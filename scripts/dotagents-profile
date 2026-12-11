@@ -1,0 +1,648 @@
+#!/usr/bin/env python3
+"""Manage workspace-scoped dotagents skill profiles for Antigravity and Claude Code."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+EXCLUDE_BEGIN = "# BEGIN dotagents-profile"
+EXCLUDE_END = "# END dotagents-profile"
+EXCLUDE_LINES = [
+    ".agents/.dotagents-profile.json",
+    ".agents/skills.json",
+    ".agents/skills/",
+    ".claude/skills/",
+]
+STATE_REL = Path(".agents/.dotagents-profile.json")
+AGY_SKILLS_REL = Path(".agents/skills.json")
+
+
+def resolve_dotagents_root(explicit: str | None = None) -> Path:
+    """Resolve dotagents root via --dotagents, DOTAGENTS_DIR, ~/.agents/dotagents, or script location."""
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    env_dir = os.environ.get("DOTAGENTS_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir))
+    home_link = Path.home() / ".agents/dotagents"
+    if home_link.exists():
+        candidates.append(home_link)
+    candidates.append(Path(__file__).resolve().parent.parent)
+
+    for cand in candidates:
+        resolved = cand.resolve()
+        if (resolved / "profiles.json").is_file():
+            return resolved
+    raise FileNotFoundError(
+        "Cannot locate dotagents profiles.json (tried --dotagents, DOTAGENTS_DIR, ~/.agents/dotagents, script parent)"
+    )
+
+
+def discover_extra_catalogs(explicit_catalogs: list[str] | None = None) -> list[Path]:
+    """Discover extra skill profile catalogs from CLI flags, env, and standard locations."""
+    candidates: list[Path] = []
+    if explicit_catalogs:
+        candidates.extend(Path(p) for p in explicit_catalogs if p.strip())
+    env_raw = os.environ.get("DOTAGENTS_EXTRA_PROFILES_MANIFEST", "")
+    for item in env_raw.split(":"):
+        item = item.strip()
+        if item:
+            candidates.append(Path(item))
+
+    agent_home = os.environ.get("DOTAGENTS_AGENT_HOME", "").strip()
+    if agent_home:
+        candidates.append(Path(agent_home) / "extra-skills/profiles.json")
+
+    candidates.extend(
+        [
+            Path.home() / ".agents/extra-profiles.json",
+            Path.home() / ".agents/extra-skills/profiles.json",
+        ]
+    )
+
+    seen: set[Path] = set()
+    found: list[Path] = []
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        resolved = cand.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            found.append(resolved)
+    return found
+
+
+def _merge_catalog_into(
+    merged: dict[str, Any], catalog_path: Path, base_dir: Path
+) -> None:
+    data = json.loads(catalog_path.read_text(encoding="utf-8"))
+    for ext_id, ext_cfg in data.get("external", {}).items():
+        if isinstance(ext_cfg, dict):
+            entry = dict(ext_cfg)
+            entry.setdefault("_base_dir", str(base_dir))
+            merged["external"][ext_id] = entry
+
+    for pname, pcfg in data.get("profiles", {}).items():
+        if not isinstance(pcfg, dict):
+            continue
+        norm_sources = []
+        for src in pcfg.get("sources", []):
+            if not isinstance(src, dict):
+                continue
+            s = dict(src)
+            if s.get("type") == "local" and s.get("path"):
+                raw_path = Path(s["path"])
+                resolved_path = raw_path if raw_path.is_absolute() else (base_dir / raw_path).resolve()
+                s["path"] = str(resolved_path)
+            norm_sources.append(s)
+        merged["profiles"][pname] = {
+            **pcfg,
+            "sources": norm_sources,
+            "_catalog": str(catalog_path),
+        }
+
+
+def load_manifest(
+    dotagents_root: Path, extra_catalogs: list[str] | None = None
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {"version": 1, "external": {}, "profiles": {}}
+    base_manifest = dotagents_root / "profiles.json"
+    _merge_catalog_into(merged, base_manifest, dotagents_root)
+    for extra in discover_extra_catalogs(extra_catalogs):
+        if extra.resolve() == base_manifest.resolve():
+            continue
+        _merge_catalog_into(merged, extra, extra.parent)
+    return merged
+
+
+def parse_profile_names(raw: str, manifest: dict[str, Any]) -> list[str]:
+    profiles_cfg = manifest.get("profiles", {})
+    tokens = [t.strip() for t in raw.split(",") if t.strip()]
+    if not tokens:
+        raise ValueError("No profile names provided.")
+    if "all" in tokens:
+        return list(profiles_cfg.keys())
+
+    selected: list[str] = []
+    unknown: list[str] = []
+    for tok in tokens:
+        if tok not in profiles_cfg:
+            unknown.append(tok)
+        elif tok not in selected:
+            selected.append(tok)
+    if unknown:
+        valid = ", ".join(sorted(profiles_cfg.keys()))
+        raise ValueError(f"Unknown profile(s): {', '.join(unknown)}. Valid: {valid}, all")
+    return selected
+
+
+def detect_auto_profiles(target_dir: Path, manifest: dict[str, Any]) -> list[str]:
+    """Infer stack profiles from project root marker files."""
+    available = set(manifest.get("profiles", {}).keys())
+    detected: list[str] = []
+
+    if (target_dir / "go.mod").is_file():
+        detected.append("go")
+    if (target_dir / "Cargo.toml").is_file():
+        detected.append("rust")
+    if any(
+        (target_dir / marker).is_file()
+        for marker in ("pyproject.toml", "setup.py", "requirements.txt", "uv.lock")
+    ):
+        detected.append("python")
+
+    frontend_hit = (target_dir / "tsconfig.json").is_file() or any(
+        any(target_dir.glob(pat))
+        for pat in ("next.config.*", "vite.config.*", "tailwind.config.*")
+    )
+    if not frontend_hit and (target_dir / "package.json").is_file():
+        try:
+            pkg = json.loads((target_dir / "package.json").read_text(encoding="utf-8"))
+            deps = {}
+            for section in ("dependencies", "devDependencies"):
+                if isinstance(pkg.get(section), dict):
+                    deps.update(pkg[section])
+            if any(k in deps for k in ("react", "next", "vite", "tailwindcss", "typescript")):
+                frontend_hit = True
+        except (OSError, json.JSONDecodeError):
+            pass
+    if frontend_hit:
+        detected.append("frontend")
+
+    return [p for p in detected if p in available]
+
+
+def _run_git(cwd: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def ensure_external_ready(
+    dotagents_root: Path,
+    ext_id: str,
+    ext_cfg: dict[str, Any],
+    *,
+    allow_init: bool = True,
+) -> Path:
+    sub_dir = dotagents_root / ext_cfg["path"]
+    subdir = ext_cfg.get("skills_subdir", "")
+    skills_dir = sub_dir / subdir if subdir else sub_dir
+
+    if (not skills_dir.is_dir() or not any(skills_dir.iterdir())) and allow_init:
+        if (dotagents_root / ".git").exists():
+            proc = _run_git(
+                dotagents_root,
+                ["submodule", "update", "--init", "--depth", "1", "--", ext_cfg["path"]],
+            )
+            if proc.returncode != 0:
+                proc2 = _run_git(
+                    dotagents_root,
+                    ["submodule", "update", "--init", "--", ext_cfg["path"]],
+                )
+                if proc2.returncode != 0:
+                    raise RuntimeError(
+                        f"Failed to initialize external submodule '{ext_id}': {proc2.stderr.strip()}"
+                    )
+
+    if not skills_dir.is_dir() or not any(skills_dir.iterdir()):
+        raise FileNotFoundError(
+            f"External skill pack '{ext_id}' is missing at {skills_dir}."
+        )
+
+    if (sub_dir / ".git").exists():
+        head = _run_git(sub_dir, ["rev-parse", "HEAD"])
+        actual = head.stdout.strip()
+        pinned = ext_cfg["pinned_commit"]
+        if head.returncode != 0 or actual != pinned:
+            raise RuntimeError(
+                f"Security check failed for '{ext_id}': HEAD '{actual}' != pinned '{pinned}'."
+            )
+
+    return skills_dir
+
+
+def resolve_profile_sources(
+    dotagents_root: Path,
+    manifest: dict[str, Any],
+    profiles: list[str],
+    *,
+    allow_init: bool = True,
+) -> tuple[list[dict[str, Any]], list[tuple[str, Path]]]:
+    """Return (antigravity_entries, [(skill_name, skill_path), ...])."""
+    externals = manifest.get("external", {})
+    profiles_cfg = manifest.get("profiles", {})
+
+    entries: list[dict[str, Any]] = []
+    seen_entry_keys: set[tuple[str, tuple[str, ...], tuple[str, ...]]] = set()
+    skills_map: dict[str, Path] = {}
+
+    for pname in profiles:
+        prof = profiles_cfg[pname]
+        prof_inc = list(prof.get("include", []) or [])
+        prof_exc = list(prof.get("exclude", []) or [])
+        for src in prof.get("sources", []):
+            src_inc = list(src.get("include", []) or []) or prof_inc
+            src_exc = list(src.get("exclude", []) or []) + prof_exc
+            src_type = src.get("type")
+
+            if src_type == "local":
+                raw_src = Path(src["path"])
+                src_dir = (
+                    raw_src if raw_src.is_absolute() else (dotagents_root / raw_src)
+                ).resolve()
+                if not src_dir.is_dir():
+                    raise FileNotFoundError(f"Local profile directory missing: {src_dir}")
+            elif src_type == "external":
+                ext_id = src["external"]
+                if ext_id not in externals:
+                    raise ValueError(f"Profile '{pname}' references unknown external '{ext_id}'")
+                ext_cfg = externals[ext_id]
+                ext_base = Path(ext_cfg.get("_base_dir", dotagents_root))
+                ext_inc = list(ext_cfg.get("include", []) or [])
+                if src_inc and ext_inc:
+                    src_inc = [s for s in src_inc if s in ext_inc]
+                elif ext_inc:
+                    src_inc = ext_inc
+                src_dir = ensure_external_ready(
+                    ext_base, ext_id, ext_cfg, allow_init=allow_init
+                ).resolve()
+            else:
+                raise ValueError(f"Unsupported source type '{src_type}' in profile '{pname}'")
+
+            inc_set = set(src_inc)
+            exc_set = set(src_exc)
+            exclude_dirs = set(exc_set)
+            for child in sorted(src_dir.iterdir(), key=lambda p: p.name):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                if not (child / "SKILL.md").is_file():
+                    exclude_dirs.add(child.name)
+                    continue
+                if inc_set and child.name not in inc_set:
+                    continue
+                if child.name in exc_set:
+                    continue
+                skills_map[child.name] = child
+
+            entry: dict[str, Any] = {"path": str(src_dir)}
+            if src_inc:
+                entry["include_only"] = sorted(set(src_inc))
+            elif exclude_dirs:
+                entry["exclude"] = sorted(exclude_dirs)
+            key = (
+                entry["path"],
+                tuple(entry.get("include_only", ())),
+                tuple(entry.get("exclude", ())),
+            )
+            if key not in seen_entry_keys:
+                seen_entry_keys.add(key)
+                entries.append(entry)
+
+    return entries, sorted(skills_map.items(), key=lambda kv: kv[0])
+
+
+def _is_git_tracked(target_dir: Path, rel_path: str) -> bool:
+    if not (target_dir / ".git").exists():
+        return False
+    proc = _run_git(target_dir, ["ls-files", "--error-unmatch", rel_path])
+    return proc.returncode == 0
+
+
+def _ensure_git_exclude(target_dir: Path) -> bool:
+    if not (target_dir / ".git").exists():
+        return False
+    proc = _run_git(target_dir, ["rev-parse", "--git-common-dir"])
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return False
+    raw_common = Path(proc.stdout.strip())
+    common_dir = raw_common if raw_common.is_absolute() else (target_dir / raw_common).resolve()
+    info_dir = common_dir / "info"
+    info_dir.mkdir(parents=True, exist_ok=True)
+    exclude_file = info_dir / "exclude"
+
+    existing = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
+    block = "\n".join([EXCLUDE_BEGIN, *EXCLUDE_LINES, EXCLUDE_END]) + "\n"
+
+    if EXCLUDE_BEGIN in existing and EXCLUDE_END in existing:
+        start = existing.index(EXCLUDE_BEGIN)
+        end = existing.index(EXCLUDE_END) + len(EXCLUDE_END)
+        if end < len(existing) and existing[end] == "\n":
+            end += 1
+        updated = existing[:start] + block + existing[end:]
+    else:
+        sep = "" if (not existing or existing.endswith("\n")) else "\n"
+        updated = existing + sep + block
+
+    if updated != existing:
+        exclude_file.write_text(updated, encoding="utf-8")
+    return True
+
+
+def _prune_empty_dirs(target_dir: Path) -> None:
+    for rel in (".claude/skills", ".claude", ".agents/skills", ".agents"):
+        d = target_dir / rel
+        if d.is_dir() and not any(d.iterdir()):
+            d.rmdir()
+
+
+def _cleanup_managed_state(target_dir: Path) -> None:
+    state_path = target_dir / STATE_REL
+    state: dict[str, Any] = {}
+    if state_path.is_file():
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            state = {}
+
+    for name in state.get("claude_symlinks", []):
+        p = target_dir / ".claude/skills" / name
+        if p.is_symlink():
+            p.unlink()
+
+    for name in state.get("agents_symlinks", []):
+        p = target_dir / ".agents/skills" / name
+        if p.is_symlink():
+            p.unlink()
+
+    agy_path = target_dir / AGY_SKILLS_REL
+    if state.get("managed_skills_json") and agy_path.is_file():
+        try:
+            data = json.loads(agy_path.read_text(encoding="utf-8"))
+            if data.get("managed_by") == "dotagents-profile":
+                agy_path.unlink()
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if state_path.is_file():
+        state_path.unlink()
+
+
+def cmd_apply(
+    dotagents_root: Path,
+    target_dir: Path,
+    profiles_raw: str,
+    *,
+    update_exclude: bool = True,
+    allow_init: bool = True,
+    extra_catalogs: list[str] | None = None,
+) -> dict[str, Any]:
+    manifest = load_manifest(dotagents_root, extra_catalogs=extra_catalogs)
+    profiles = parse_profile_names(profiles_raw, manifest)
+    entries, skills = resolve_profile_sources(
+        dotagents_root, manifest, profiles, allow_init=allow_init
+    )
+
+    _cleanup_managed_state(target_dir)
+
+    agy_path = target_dir / AGY_SKILLS_REL
+    can_write_skills_json = not _is_git_tracked(target_dir, str(AGY_SKILLS_REL))
+    if can_write_skills_json and agy_path.exists():
+        try:
+            existing_agy = json.loads(agy_path.read_text(encoding="utf-8"))
+            can_write_skills_json = existing_agy.get("managed_by") == "dotagents-profile"
+        except (OSError, json.JSONDecodeError):
+            can_write_skills_json = False
+
+    managed_skills_json = False
+    agents_symlinks: list[str] = []
+    if can_write_skills_json:
+        agy_path.parent.mkdir(parents=True, exist_ok=True)
+        agy_payload = {
+            "managed_by": "dotagents-profile",
+            "profiles": profiles,
+            "entries": entries,
+        }
+        agy_path.write_text(json.dumps(agy_payload, indent=2) + "\n", encoding="utf-8")
+        managed_skills_json = True
+    else:
+        agy_skills_dir = target_dir / ".agents/skills"
+        agy_skills_dir.mkdir(parents=True, exist_ok=True)
+        for name, src in skills:
+            dest = agy_skills_dir / name
+            if dest.is_symlink():
+                dest.unlink()
+            if not dest.exists():
+                dest.symlink_to(src)
+                agents_symlinks.append(name)
+
+    claude_dir = target_dir / ".claude/skills"
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    claude_symlinks: list[str] = []
+    for name, src in skills:
+        dest = claude_dir / name
+        if dest.is_symlink():
+            dest.unlink()
+        if not dest.exists():
+            dest.symlink_to(src)
+            claude_symlinks.append(name)
+
+    excluded = _ensure_git_exclude(target_dir) if update_exclude else False
+
+    state_path = target_dir / STATE_REL
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_payload = {
+        "dotagents_root": str(dotagents_root),
+        "profiles": profiles,
+        "managed_skills_json": managed_skills_json,
+        "agents_symlinks": agents_symlinks,
+        "claude_symlinks": claude_symlinks,
+    }
+    state_path.write_text(json.dumps(state_payload, indent=2) + "\n", encoding="utf-8")
+
+    return {
+        "action": "apply",
+        "dir": str(target_dir),
+        "dotagents_root": str(dotagents_root),
+        "profiles": profiles,
+        "skills_count": len(skills),
+        "managed_skills_json": managed_skills_json,
+        "agents_symlinks_count": len(agents_symlinks),
+        "claude_symlinks_count": len(claude_symlinks),
+        "git_excluded": excluded,
+    }
+
+
+def cmd_clear(target_dir: Path) -> dict[str, Any]:
+    _cleanup_managed_state(target_dir)
+    _prune_empty_dirs(target_dir)
+    return {"action": "clear", "dir": str(target_dir), "profiles": []}
+
+
+def cmd_auto(
+    dotagents_root: Path,
+    target_dir: Path,
+    *,
+    update_exclude: bool = True,
+    allow_init: bool = True,
+    extra_catalogs: list[str] | None = None,
+) -> dict[str, Any]:
+    manifest = load_manifest(dotagents_root, extra_catalogs=extra_catalogs)
+    detected = detect_auto_profiles(target_dir, manifest)
+    if not detected:
+        res = cmd_clear(target_dir)
+        res["action"] = "auto"
+        res["detected"] = []
+        return res
+    res = cmd_apply(
+        dotagents_root,
+        target_dir,
+        ",".join(detected),
+        update_exclude=update_exclude,
+        allow_init=allow_init,
+        extra_catalogs=extra_catalogs,
+    )
+    res["action"] = "auto"
+    res["detected"] = detected
+    return res
+
+
+def cmd_status(
+    dotagents_root: Path,
+    target_dir: Path,
+    *,
+    extra_catalogs: list[str] | None = None,
+) -> dict[str, Any]:
+    manifest = load_manifest(dotagents_root, extra_catalogs=extra_catalogs)
+    state_path = target_dir / STATE_REL
+    applied: list[str] = []
+    if state_path.is_file():
+        try:
+            applied = json.loads(state_path.read_text(encoding="utf-8")).get("profiles", [])
+        except (OSError, json.JSONDecodeError):
+            applied = []
+    return {
+        "action": "status",
+        "dir": str(target_dir),
+        "dotagents_root": str(dotagents_root),
+        "applied_profiles": applied,
+        "detected_profiles": detect_auto_profiles(target_dir, manifest),
+        "skills_json_exists": (target_dir / AGY_SKILLS_REL).is_file(),
+    }
+
+
+def cmd_list(
+    dotagents_root: Path, *, extra_catalogs: list[str] | None = None
+) -> dict[str, Any]:
+    manifest = load_manifest(dotagents_root, extra_catalogs=extra_catalogs)
+    return {
+        "action": "list",
+        "dotagents_root": str(dotagents_root),
+        "profiles": {
+            k: v.get("description", "")
+            for k, v in manifest.get("profiles", {}).items()
+        },
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Apply or clear workspace-scoped dotagents skill profiles."
+    )
+    parser.add_argument("--dotagents", default=None, help="Override dotagents root directory.")
+    parser.add_argument(
+        "--catalog",
+        action="append",
+        default=[],
+        help="Extra profile catalog JSON path (repeatable).",
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_apply = sub.add_parser("apply", help="Apply explicit profile(s) to a workspace.")
+    p_apply.add_argument("--dir", default=".", help="Target workspace/worktree directory.")
+    p_apply.add_argument("--profile", required=True, help="Comma-separated profile names or 'all'.")
+    p_apply.add_argument("--no-exclude", action="store_true", help="Do not touch .git/info/exclude.")
+    p_apply.add_argument("--no-init", action="store_true", help="Do not lazy-init external submodules.")
+    p_apply.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_auto = sub.add_parser("auto", help="Detect stack markers and apply matching profiles.")
+    p_auto.add_argument("--dir", default=".", help="Target workspace/worktree directory.")
+    p_auto.add_argument("--no-exclude", action="store_true", help="Do not touch .git/info/exclude.")
+    p_auto.add_argument("--no-init", action="store_true", help="Do not lazy-init external submodules.")
+    p_auto.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_clear = sub.add_parser("clear", help="Remove dotagents-managed profile artifacts.")
+    p_clear.add_argument("--dir", default=".", help="Target workspace/worktree directory.")
+    p_clear.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_status = sub.add_parser("status", help="Show applied and detected profiles for a workspace.")
+    p_status.add_argument("--dir", default=".", help="Target workspace/worktree directory.")
+    p_status.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_list = sub.add_parser("list", help="List available profiles from profiles.json.")
+    p_list.add_argument("--json", action="store_true", help="Emit JSON output.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        dotagents_root = resolve_dotagents_root(args.dotagents)
+        extra_catalogs = list(args.catalog or [])
+        if args.subcommand == "list":
+            res = cmd_list(dotagents_root, extra_catalogs=extra_catalogs)
+        else:
+            target_dir = Path(args.dir).resolve()
+            if not target_dir.is_dir():
+                raise FileNotFoundError(f"Target directory does not exist: {target_dir}")
+            if args.subcommand == "apply":
+                res = cmd_apply(
+                    dotagents_root,
+                    target_dir,
+                    args.profile,
+                    update_exclude=not args.no_exclude,
+                    allow_init=not args.no_init,
+                    extra_catalogs=extra_catalogs,
+                )
+            elif args.subcommand == "auto":
+                res = cmd_auto(
+                    dotagents_root,
+                    target_dir,
+                    update_exclude=not args.no_exclude,
+                    allow_init=not args.no_init,
+                    extra_catalogs=extra_catalogs,
+                )
+            elif args.subcommand == "clear":
+                res = cmd_clear(target_dir)
+            elif args.subcommand == "status":
+                res = cmd_status(dotagents_root, target_dir, extra_catalogs=extra_catalogs)
+            else:
+                parser.error(f"Unknown subcommand: {args.subcommand}")
+                return 2
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+    elif args.subcommand == "list":
+        for name, desc in res["profiles"].items():
+            print(f"{name}: {desc}")
+    elif args.subcommand == "status":
+        print(
+            f"dir={res['dir']} applied={','.join(res['applied_profiles']) or 'none'} "
+            f"detected={','.join(res['detected_profiles']) or 'none'}"
+        )
+    else:
+        print(
+            f"{res['action']}: dir={res['dir']} profiles={','.join(res.get('profiles', [])) or 'none'}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,15 @@
+[submodule "external/cc-skills-golang"]
+	path = external/cc-skills-golang
+	url = https://github.com/samber/cc-skills-golang.git
+[submodule "external/apollographql-skills"]
+	path = external/apollographql-skills
+	url = https://github.com/apollographql/skills.git
+[submodule "external/astral-agent-plugins"]
+	path = external/astral-agent-plugins
+	url = https://github.com/astral-sh/agent-plugins.git
+[submodule "external/unslop"]
+	path = external/unslop
+	url = https://github.com/heydamir/unslop.git
+[submodule "external/vercel-agent-skills"]
+	path = external/vercel-agent-skills
+	url = https://github.com/vercel-labs/agent-skills.git

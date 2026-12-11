@@ -1,0 +1,7 @@
+.DS_Store
+*.bak
+.ruff_cache/
+__pycache__/
+*.pyc
+hooks/bin/
+hooks/quality-gate/target/

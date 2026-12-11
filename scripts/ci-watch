@@ -1,0 +1,1665 @@
+#!/usr/bin/env python3
+"""Early-alert GitHub CI watcher for AI agents and developers.
+
+Monitors pull requests, workflow runs, branches, or commits via the GitHub CLI
+(``gh``) and emits actionable failure alerts as soon as any signal fails:
+live failure annotations on running checks, failed steps inside still-running
+Actions jobs, completed failed jobs/checks (with cleaned log tails), or legacy
+commit statuses. Supports ``fail-fast`` (with resumable ``--state-file``
+cursors) and ``stream`` (NDJSON) modes using Python 3 standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+EXIT_ALL_PASSED = 0
+EXIT_FAILURE = 1
+EXIT_ERROR = 2
+EXIT_TIMEOUT = 3
+EXIT_SUPERSEDED = 4
+
+BASE_FAILURE_CONCLUSIONS = frozenset(
+    {"failure", "timed_out", "action_required", "startup_failure"}
+)
+PASSED_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+PENDING_STATUSES = frozenset(
+    {"queued", "in_progress", "waiting", "pending", "requested"}
+)
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+GH_RUN_VIEW_PREFIX_RE = re.compile(
+    r"^[^\t\n]+\t[^\t\n]+\t(?=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})"
+)
+GH_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s?")
+POST_JOB_CLEANUP_RE = re.compile(r"^Post job cleanup\.?$")
+ERROR_LINE_RE = re.compile(
+    r"(?:##\[error\]|\bError:|\bAssertionError\b|FAIL\b|FAILED\b|\bfatal:|\bpanic:)"
+)
+GENERIC_EXIT_LOG_RE = re.compile(
+    r"^##\[error\]Process completed with exit code \d+\.?$"
+)
+GENERIC_EXIT_ANNOTATION_RE = re.compile(r"^Process completed with exit code \d+\.?$")
+ACTIONS_RUN_URL_RE = re.compile(r"/actions/runs/(\d+)(?:/|$)")
+CONCURRENCY_CANCEL_RE = re.compile(
+    r"canceling since a higher priority waiting request", re.IGNORECASE
+)
+MAX_ANNOTATIONS_PER_ALERT = 10
+
+_TRANSIENT_ERROR_MARKERS: tuple[str, ...] = (
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection refused",
+    "unexpected eof",
+    "temporary failure",
+    "bad gateway",
+    "service unavailable",
+    "secondary rate limit",
+    "rate limit",
+    "abuse detection",
+    "tls handshake",
+    "could not resolve host",
+    "reset by peer",
+    "broken pipe",
+)
+_TRANSIENT_STATUS_OR_EOF_RE = re.compile(r"\b(?:429|500|502|503|504|618|eof)\b")
+_NON_TRANSIENT_HTTP_MARKERS: tuple[str, ...] = (
+    "http 400",
+    "http 401",
+    "http 404",
+    "http 422",
+    "not found (http 404)",
+    "unprocessable",
+    "could not resolve",
+)
+
+
+class CiWatchError(RuntimeError):
+    """Raised on configuration, target resolution, or non-transient API errors."""
+
+
+@dataclass(frozen=True)
+class WatchTarget:
+    """Resolved GitHub target to monitor."""
+
+    repo: str
+    kind: str  # "pr", "run", "branch", "sha"
+    sha: str
+    pr_number: int | None = None
+    run_id: int | None = None
+    branch: str | None = None
+    url: str = ""
+
+
+@dataclass(frozen=True)
+class WatchConfig:
+    """Runtime configuration for :func:`watch_ci`."""
+
+    mode: str = "fail-fast"
+    interval: float = 10.0
+    timeout: float = 1800.0
+    startup_grace: float = 45.0
+    settle_seconds: float = 5.0
+    expected_checks: int = 0
+    state_file: Path | None = None
+    ignore_checks: tuple[re.Pattern[str], ...] = ()
+    ignore_steps: tuple[re.Pattern[str], ...] = ()
+    strict_job_only: bool = False
+    ignore_cancelled: bool = False
+    log_tail: int = 60
+    json_output: bool = False
+
+
+@dataclass
+class FailureAlert:
+    """Structured actionable alert for a single failing CI entity."""
+
+    entity_key: str
+    kind: str  # "step_failure", "annotation_failure", "job_failure", "check_failure", "status_failure"
+    name: str
+    conclusion: str
+    workflow: str = ""
+    job_id: int | None = None
+    run_id: int | None = None
+    step_name: str = ""
+    step_number: int | None = None
+    url: str = ""
+    annotations: list[dict[str, Any]] = field(default_factory=list)
+    log_tail: str = ""
+    log_note: str = ""
+    description: str = ""
+
+
+def is_transient_gh_error(stderr: str, stdout: str = "") -> bool:
+    """Return True when ``gh`` output indicates a transient network or API error."""
+    combined = f"{stderr or ''}\n{stdout or ''}".lower()
+    if any(
+        marker in combined
+        for marker in _NON_TRANSIENT_HTTP_MARKERS
+        if not (marker == "could not resolve" and "could not resolve host" in combined)
+    ):
+        return False
+    if re.search(r"\b403\b", combined):
+        return any(
+            marker in combined
+            for marker in ("rate limit", "secondary rate limit", "abuse")
+        )
+    if _TRANSIENT_STATUS_OR_EOF_RE.search(combined):
+        return True
+    return any(marker in combined for marker in _TRANSIENT_ERROR_MARKERS)
+
+
+def run_gh_with_retry(
+    args: Sequence[str],
+    *,
+    max_attempts: int = 4,
+    base_delay: float = 1.5,
+    max_delay: float = 20.0,
+    sleep_fn: Callable[[float], Any] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Execute ``gh`` with exponential backoff and jitter on transient errors."""
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
+
+    exec_runner = runner if runner is not None else subprocess.run
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
+    cmd = ["gh", *args]
+
+    for attempt in range(1, max_attempts + 1):
+        result = exec_runner(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            return result
+        if attempt < max_attempts and is_transient_gh_error(
+            result.stderr or "",
+            result.stdout or "",
+        ):
+            delay = min(max_delay, base_delay * (2 ** (attempt - 1))) + random.uniform(
+                0.0, 0.5
+            )
+            sleeper(delay)
+            continue
+        return result
+
+    raise AssertionError("Unreachable: loop must return on final attempt")
+
+
+def _run_gh_text(
+    args: Sequence[str],
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str:
+    """Execute a ``gh`` command with retries and raise :class:`CiWatchError` on failure."""
+    res = run_gh_with_retry(args, runner=runner)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        raise CiWatchError(
+            f"gh {' '.join(args)} failed (exit {res.returncode}): {detail}"
+        )
+    return res.stdout
+
+
+def _gh_api_json(
+    endpoint: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> Any:
+    """Fetch JSON from ``gh api <endpoint>``."""
+    raw = _run_gh_text(["api", endpoint], runner=runner)
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise CiWatchError(f"Invalid JSON from gh api {endpoint}: {exc}") from exc
+
+
+def _append_query_param(endpoint: str, key: str, value: Any) -> str:
+    """Append a query parameter to a relative GitHub API endpoint."""
+    sep = "&" if "?" in endpoint else "?"
+    return f"{endpoint}{sep}{key}={value}"
+
+
+def _gh_api_paginated(
+    endpoint: str,
+    items_key: str,
+    *,
+    per_page: int = 100,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Paginate an object-wrapped GitHub REST list endpoint (e.g. check_runs, jobs)."""
+    collected: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        paged = _append_query_param(endpoint, "per_page", per_page)
+        paged = _append_query_param(paged, "page", page)
+        payload = _gh_api_json(paged, runner=runner)
+        if not isinstance(payload, dict):
+            raise CiWatchError(
+                f"Expected JSON object from {paged}, got {type(payload).__name__}"
+            )
+        items = payload.get(items_key, [])
+        if not isinstance(items, list):
+            raise CiWatchError(f"Expected list at {items_key!r} from {paged}")
+        collected.extend(item for item in items if isinstance(item, dict))
+        total_count = payload.get("total_count")
+        if not items or len(items) < per_page:
+            break
+        if isinstance(total_count, int) and len(collected) >= total_count:
+            break
+        page += 1
+    return collected
+
+
+def _matches_any(text: str, patterns: Sequence[re.Pattern[str]]) -> bool:
+    """Return True when any regex pattern matches ``text``."""
+    return any(pattern.search(text) for pattern in patterns)
+
+
+def _merge_index_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge overlapping or adjacent inclusive ``(start, end)`` index ranges."""
+    if not ranges:
+        return []
+    ordered = sorted(ranges)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end + 1:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _select_error_context_indices(
+    cleaned_lines: list[str],
+    tail_start: int,
+    max_lines: int,
+) -> list[int]:
+    """Select context windows around early error lines within ``max_lines`` budget."""
+    all_error_indices = [
+        idx for idx in range(tail_start) if ERROR_LINE_RE.search(cleaned_lines[idx])
+    ]
+    if not all_error_indices:
+        return []
+    specific_indices = [
+        idx
+        for idx in all_error_indices
+        if not GENERIC_EXIT_LOG_RE.search(cleaned_lines[idx].strip())
+    ]
+    error_indices = specific_indices or all_error_indices
+
+    context_budget = max(1, (max_lines * 3) // 5)
+    selected_ranges: list[tuple[int, int]] = []
+    for idx in reversed(error_indices):
+        window = (max(0, idx - 5), min(tail_start - 1, idx + 2))
+        candidate = _merge_index_ranges([*selected_ranges, window])
+        count = sum(end - start + 1 for start, end in candidate)
+        if count <= context_budget:
+            selected_ranges = candidate
+        elif not selected_ranges:
+            start, end = window
+            selected_ranges = [(max(start, end - context_budget + 1), end)]
+            break
+        else:
+            break
+
+    indices: list[int] = []
+    for start, end in selected_ranges:
+        indices.extend(range(start, end + 1))
+    return indices[:context_budget]
+
+
+def clean_log_tail(raw_log: str, max_lines: int = 60) -> str:
+    """Strip ANSI codes, timestamps, and Post-job cleanup; keep error context + tail."""
+    if not raw_log or max_lines <= 0:
+        return ""
+    cleaned_lines: list[str] = []
+    for line in raw_log.splitlines():
+        line = ANSI_ESCAPE_RE.sub("", line)
+        line = GH_RUN_VIEW_PREFIX_RE.sub("", line)
+        line = GH_TIMESTAMP_RE.sub("", line)
+        cleaned_lines.append(line.rstrip())
+
+    cleanup_idx: int | None = None
+    for idx in range(len(cleaned_lines) - 1, -1, -1):
+        if POST_JOB_CLEANUP_RE.match(cleaned_lines[idx].strip()):
+            cleanup_idx = idx
+            break
+    if cleanup_idx is not None and cleanup_idx > 0:
+        cleaned_lines = cleaned_lines[:cleanup_idx]
+
+    while cleaned_lines and not cleaned_lines[-1]:
+        cleaned_lines.pop()
+    if not cleaned_lines:
+        return ""
+
+    if len(cleaned_lines) <= max_lines:
+        return "\n".join(cleaned_lines)
+
+    tail_start = len(cleaned_lines) - max_lines
+    context_indices = _select_error_context_indices(
+        cleaned_lines, tail_start, max_lines
+    )
+    if not context_indices:
+        return "\n".join(cleaned_lines[tail_start:])
+
+    tail_budget = max_lines - len(context_indices)
+    tail_slice = (
+        cleaned_lines[len(cleaned_lines) - tail_budget :] if tail_budget > 0 else []
+    )
+    context_lines = [cleaned_lines[idx] for idx in context_indices]
+    if not tail_slice:
+        return "\n".join(context_lines)
+    return "\n".join([*context_lines, "---", *tail_slice])
+
+
+def detect_current_repo(
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str:
+    """Detect ``OWNER/REPO`` from the current working directory via ``gh repo view``."""
+    out = _run_gh_text(
+        ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+        runner=runner,
+    ).strip()
+    if "/" not in out:
+        raise CiWatchError(
+            "Could not detect current repository; pass --repo OWNER/REPO."
+        )
+    return out
+
+
+def detect_current_pr(
+    repo: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> int:
+    """Detect the pull request number for the current branch via ``gh pr view``."""
+    out = _run_gh_text(
+        ["pr", "view", "--repo", repo, "--json", "number", "--jq", ".number"],
+        runner=runner,
+    ).strip()
+    try:
+        return int(out)
+    except ValueError as exc:
+        raise CiWatchError(
+            f"Could not detect an open PR for current branch in {repo}; pass --pr, --run, --branch, or --sha."
+        ) from exc
+
+
+def resolve_target(
+    *,
+    repo: str | None,
+    pr: int | None,
+    run_id: int | None,
+    branch: str | None,
+    sha: str | None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> WatchTarget:
+    """Resolve CLI target arguments into a :class:`WatchTarget` with a full 40-char SHA."""
+    resolved_repo = repo or detect_current_repo(runner=runner)
+
+    if pr is None and run_id is None and branch is None and sha is None:
+        pr = detect_current_pr(resolved_repo, runner=runner)
+
+    if pr is not None:
+        data = _gh_api_json(f"repos/{resolved_repo}/pulls/{pr}", runner=runner)
+        head_sha = str(((data.get("head") or {}).get("sha")) or "")
+        if not head_sha:
+            raise CiWatchError(f"PR #{pr} in {resolved_repo} has no head SHA.")
+        return WatchTarget(
+            repo=resolved_repo,
+            kind="pr",
+            sha=head_sha,
+            pr_number=pr,
+            url=str(data.get("html_url") or ""),
+        )
+
+    if run_id is not None:
+        data = _gh_api_json(
+            f"repos/{resolved_repo}/actions/runs/{run_id}", runner=runner
+        )
+        head_sha = str(data.get("head_sha") or "")
+        if not head_sha:
+            raise CiWatchError(
+                f"Workflow run {run_id} in {resolved_repo} has no head_sha."
+            )
+        return WatchTarget(
+            repo=resolved_repo,
+            kind="run",
+            sha=head_sha,
+            run_id=run_id,
+            url=str(data.get("html_url") or ""),
+        )
+
+    if branch is not None:
+        data = _gh_api_json(f"repos/{resolved_repo}/commits/{branch}", runner=runner)
+        full_sha = str(data.get("sha") or "")
+        if not full_sha:
+            raise CiWatchError(
+                f"Branch {branch!r} in {resolved_repo} resolved to empty SHA."
+            )
+        return WatchTarget(
+            repo=resolved_repo,
+            kind="branch",
+            sha=full_sha,
+            branch=branch,
+            url=str(data.get("html_url") or ""),
+        )
+
+    assert sha is not None
+    data = _gh_api_json(f"repos/{resolved_repo}/commits/{sha}", runner=runner)
+    full_sha = str(data.get("sha") or "")
+    if not full_sha:
+        raise CiWatchError(f"Commit {sha!r} in {resolved_repo} resolved to empty SHA.")
+    return WatchTarget(
+        repo=resolved_repo,
+        kind="sha",
+        sha=full_sha,
+        url=str(data.get("html_url") or ""),
+    )
+
+
+def check_superseded(
+    target: WatchTarget,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str | None:
+    """Return the new SHA if a PR or branch head moved past ``target.sha``."""
+    if target.kind == "pr" and target.pr_number is not None:
+        data = _gh_api_json(
+            f"repos/{target.repo}/pulls/{target.pr_number}", runner=runner
+        )
+        current_sha = str(((data.get("head") or {}).get("sha")) or "")
+        if current_sha and current_sha != target.sha:
+            return current_sha
+    elif target.kind == "branch" and target.branch is not None:
+        data = _gh_api_json(
+            f"repos/{target.repo}/commits/{target.branch}", runner=runner
+        )
+        current_sha = str(data.get("sha") or "")
+        if current_sha and current_sha != target.sha:
+            return current_sha
+    return None
+
+
+def load_state_file(
+    path: Path | None, repo: str, sha: str
+) -> tuple[set[str], set[str]]:
+    """Load persisted ``(seen_entities, seen_annotations)`` when ``repo`` and ``sha`` match."""
+    if path is None or not path.is_file():
+        return set(), set()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set(), set()
+    if not isinstance(payload, dict):
+        return set(), set()
+    if payload.get("repo") != repo or payload.get("sha") != sha:
+        return set(), set()
+    seen = payload.get("seen", [])
+    seen_anns = payload.get("seen_annotations", [])
+    entity_set = (
+        {str(item) for item in seen if isinstance(item, str)}
+        if isinstance(seen, list)
+        else set()
+    )
+    ann_set = (
+        {str(item) for item in seen_anns if isinstance(item, str)}
+        if isinstance(seen_anns, list)
+        else set()
+    )
+    return entity_set, ann_set
+
+
+def save_state_file(
+    path: Path | None,
+    repo: str,
+    sha: str,
+    seen_entities: set[str],
+    seen_annotations: set[str],
+) -> None:
+    """Atomically write cursor state via a sibling temporary file + ``os.replace``."""
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (
+        json.dumps(
+            {
+                "repo": repo,
+                "sha": sha,
+                "seen": sorted(seen_entities),
+                "seen_annotations": sorted(seen_annotations),
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _annotation_fingerprint(entity_key: str, ann: dict[str, Any]) -> str:
+    """Compute a stable fingerprint for a failure annotation scoped to ``entity_key``."""
+    raw = (
+        f"{ann.get('path') or ''}|{ann.get('start_line') or ''}|"
+        f"{ann.get('title') or ''}|{ann.get('message') or ''}"
+    )
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return f"ann:{entity_key}:{digest}"
+
+
+def _entity_from_annotation_fp(fp: str) -> str | None:
+    """Extract ``entity_key`` from ``ann:<entity_key>:<hash>``."""
+    if not fp.startswith("ann:"):
+        return None
+    body = fp[4:]
+    entity_key, sep, _ = body.rpartition(":")
+    return entity_key if sep and entity_key else None
+
+
+def _is_generic_exit_annotation(ann: dict[str, Any]) -> bool:
+    """Return True when ``ann`` is only a generic runner exit-code message."""
+    msg = str(ann.get("message") or "").strip()
+    return bool(GENERIC_EXIT_ANNOTATION_RE.match(msg))
+
+
+def _is_concurrency_cancel_annotations(annotations: Sequence[dict[str, Any]]) -> bool:
+    """Return True when any annotation reports GitHub concurrency cancellation."""
+    return any(
+        CONCURRENCY_CANCEL_RE.search(str(ann.get("message") or ""))
+        for ann in annotations
+    )
+
+
+def _fetch_failure_annotations(
+    repo: str,
+    check_run_id: int,
+    *,
+    allow_generic_only: bool = False,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch up to 50 annotations for ``check_run_id`` and filter failure-level items."""
+    raw = _gh_api_json(
+        f"repos/{repo}/check-runs/{check_run_id}/annotations?per_page=50",
+        runner=runner,
+    )
+    if not isinstance(raw, list):
+        return []
+    specific: list[dict[str, Any]] = []
+    generic: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict) or item.get("annotation_level") != "failure":
+            continue
+        ann = {
+            "path": item.get("path") or "",
+            "start_line": item.get("start_line"),
+            "end_line": item.get("end_line"),
+            "title": item.get("title") or "",
+            "message": item.get("message") or "",
+        }
+        if _is_generic_exit_annotation(ann):
+            generic.append(ann)
+        else:
+            specific.append(ann)
+    if specific:
+        return specific[:MAX_ANNOTATIONS_PER_ALERT]
+    if allow_generic_only:
+        return generic[:MAX_ANNOTATIONS_PER_ALERT]
+    return []
+
+
+def _fetch_job_log_tail(
+    repo: str,
+    run_id: int | None,
+    job_id: int,
+    *,
+    max_lines: int,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[str, str]:
+    """Fetch and clean job log tail; handle ``--allow-escape-sequences`` and fallback."""
+    if max_lines <= 0:
+        return "", ""
+    endpoint = f"repos/{repo}/actions/jobs/{job_id}/logs"
+    res = run_gh_with_retry(
+        ["api", "--allow-escape-sequences", endpoint],
+        max_attempts=2,
+        runner=runner,
+    )
+    if res.returncode != 0 and "unknown flag" in (res.stderr or "").lower():
+        res = run_gh_with_retry(["api", endpoint], max_attempts=2, runner=runner)
+
+    if res.returncode != 0 and run_id is not None:
+        res = run_gh_with_retry(
+            [
+                "run",
+                "view",
+                str(run_id),
+                "--job",
+                str(job_id),
+                "--log-failed",
+                "--repo",
+                repo,
+            ],
+            max_attempts=2,
+            runner=runner,
+        )
+
+    if res.returncode != 0:
+        run_hint = f"--job {job_id}" if run_id is None else f"{run_id} --job {job_id}"
+        return (
+            "",
+            f"logs unavailable yet; run gh run view {run_hint} --log-failed --repo {repo}",
+        )
+    return clean_log_tail(res.stdout or "", max_lines=max_lines), ""
+
+
+def _build_resume_command(target: WatchTarget, config: WatchConfig) -> str:
+    """Build a concrete command hint to resume watching remaining CI checks."""
+    invoked = Path(sys.argv[0]).name if sys.argv else "ci-watch.py"
+    parts = (
+        ["ci-watch"] if invoked == "ci-watch" else ["python3", "scripts/ci-watch.py"]
+    )
+    parts.extend(["--repo", target.repo])
+    if target.kind == "pr" and target.pr_number is not None:
+        parts.extend(["--pr", str(target.pr_number)])
+    elif target.kind == "run" and target.run_id is not None:
+        parts.extend(["--run", str(target.run_id)])
+    elif target.kind == "branch" and target.branch is not None:
+        parts.extend(["--branch", target.branch])
+    else:
+        parts.extend(["--sha", target.sha])
+
+    state_hint = (
+        str(config.state_file)
+        if config.state_file is not None
+        else f"/tmp/ci-watch-{target.sha[:8]}.json"
+    )
+    parts.extend(["--state-file", state_hint, "--json"])
+    return " ".join(parts)
+
+
+def _find_superseded_cancelled_run_ids(
+    workflow_runs: Sequence[dict[str, Any]],
+) -> set[int]:
+    """Return IDs of cancelled runs superseded by a newer run of the same workflow+event."""
+    grouped: dict[tuple[Any, str], list[dict[str, Any]]] = {}
+    for run in workflow_runs:
+        run_id = run.get("id")
+        if not isinstance(run_id, int):
+            continue
+        wf_key = run.get("workflow_id") or run.get("name") or ""
+        event_key = str(run.get("event") or "")
+        grouped.setdefault((wf_key, event_key), []).append(run)
+
+    superseded: set[int] = set()
+    for runs in grouped.values():
+        if len(runs) < 2:
+            continue
+        latest_id = max(r["id"] for r in runs)
+        for run in runs:
+            if (
+                run["id"] < latest_id
+                and run.get("status") == "completed"
+                and run.get("conclusion") == "cancelled"
+            ):
+                superseded.add(run["id"])
+    return superseded
+
+
+def collect_snapshot(
+    target: WatchTarget,
+    config: WatchConfig,
+    seen_entities: set[str],
+    completed_ok_runs: dict[int, dict[str, Any]],
+    *,
+    seen_annotations: set[str] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[list[FailureAlert], set[str], dict[str, Any]]:
+    """Query GitHub CI endpoints and detect newly failed steps, annotations, jobs, or statuses."""
+    seen_anns = seen_annotations if seen_annotations is not None else set()
+    failure_conclusions = set(BASE_FAILURE_CONCLUSIONS)
+    non_failing_terminal = set(PASSED_CONCLUSIONS)
+    if config.ignore_cancelled:
+        non_failing_terminal.add("cancelled")
+    else:
+        failure_conclusions.add("cancelled")
+
+    check_runs = _gh_api_paginated(
+        f"repos/{target.repo}/commits/{target.sha}/check-runs",
+        "check_runs",
+        runner=runner,
+    )
+    check_runs_by_id = {
+        cr["id"]: cr for cr in check_runs if isinstance(cr.get("id"), int)
+    }
+
+    if target.kind == "run" and target.run_id is not None:
+        run_obj = _gh_api_json(
+            f"repos/{target.repo}/actions/runs/{target.run_id}", runner=runner
+        )
+        workflow_runs = [run_obj] if isinstance(run_obj, dict) else []
+    else:
+        workflow_runs = _gh_api_paginated(
+            f"repos/{target.repo}/actions/runs?head_sha={target.sha}",
+            "workflow_runs",
+            runner=runner,
+        )
+
+    superseded_run_ids = (
+        _find_superseded_cancelled_run_ids(workflow_runs)
+        if target.kind != "run"
+        else set()
+    )
+
+    new_alerts: list[FailureAlert] = []
+    all_failed_entities: set[str] = set()
+    new_entity_keys: set[str] = set()
+    new_annotation_fps: set[str] = set()
+    observed_job_ids: set[int] = set()
+    observed_run_ids: set[int] = set(superseded_run_ids)
+    counts = {"total": 0, "pending": 0, "passed": 0, "failed": 0}
+    running_jobs: list[str] = []
+
+    def had_prior_ann(entity_key: str) -> bool:
+        prefix = f"ann:{entity_key}:"
+        return any(fp.startswith(prefix) for fp in seen_anns)
+
+    for run in workflow_runs:
+        run_id = run.get("id")
+        if not isinstance(run_id, int):
+            continue
+        observed_run_ids.add(run_id)
+        if run_id in superseded_run_ids:
+            continue
+        run_name = str(run.get("name") or f"run-{run_id}")
+        run_status = str(run.get("status") or "")
+        run_conclusion = str(run.get("conclusion") or "")
+
+        if run_id in completed_ok_runs:
+            cached = completed_ok_runs[run_id]
+            counts["total"] += cached["total"]
+            counts["passed"] += cached["passed"]
+            observed_job_ids.update(cached["job_ids"])
+            continue
+
+        if run_status == "queued":
+            if not _matches_any(run_name, config.ignore_checks):
+                counts["total"] += 1
+                counts["pending"] += 1
+                running_jobs.append(f"{run_name} (queued)")
+            continue
+
+        jobs = _gh_api_paginated(
+            f"repos/{target.repo}/actions/runs/{run_id}/jobs",
+            "jobs",
+            runner=runner,
+        )
+        if not jobs and run_status in PENDING_STATUSES:
+            if not _matches_any(run_name, config.ignore_checks):
+                counts["total"] += 1
+                counts["pending"] += 1
+                running_jobs.append(f"{run_name} ({run_status})")
+            continue
+
+        run_total = 0
+        run_passed = 0
+        run_job_ids: list[int] = []
+        run_all_ok = (
+            run_status == "completed" and run_conclusion in non_failing_terminal
+        )
+
+        for job in jobs:
+            job_id = job.get("id")
+            if not isinstance(job_id, int):
+                continue
+            observed_job_ids.add(job_id)
+            run_job_ids.append(job_id)
+            job_name = str(job.get("name") or f"job-{job_id}")
+            qualified_name = f"{run_name} / {job_name}"
+            if _matches_any(job_name, config.ignore_checks) or _matches_any(
+                qualified_name, config.ignore_checks
+            ):
+                continue
+
+            counts["total"] += 1
+            run_total += 1
+            entity_key = f"job:{job_id}"
+            cr = check_runs_by_id.get(job_id)
+            annotations_count = int(
+                ((cr or {}).get("output") or {}).get("annotations_count") or 0
+            )
+            job_url = str(
+                job.get("html_url")
+                or (cr or {}).get("details_url")
+                or run.get("html_url")
+                or ""
+            )
+            job_status = str(job.get("status") or "")
+            job_conclusion = str(job.get("conclusion") or "")
+            failed_steps = [
+                step
+                for step in (job.get("steps") or [])
+                if isinstance(step, dict)
+                and step.get("status") == "completed"
+                and step.get("conclusion") in failure_conclusions
+                and not _matches_any(str(step.get("name") or ""), config.ignore_steps)
+            ]
+
+            if job_status == "completed":
+                if job_conclusion in failure_conclusions:
+                    annotations = (
+                        _fetch_failure_annotations(
+                            target.repo,
+                            job_id,
+                            allow_generic_only=True,
+                            runner=runner,
+                        )
+                        if entity_key not in seen_entities and annotations_count > 0
+                        else []
+                    )
+                    if (
+                        job_conclusion == "cancelled"
+                        and not config.ignore_cancelled
+                        and _is_concurrency_cancel_annotations(annotations)
+                    ):
+                        counts["total"] -= 1
+                        run_total -= 1
+                        continue
+                    run_all_ok = False
+                    all_failed_entities.add(entity_key)
+                    counts["failed"] += 1
+                    if entity_key not in seen_entities:
+                        unseen_specific = [
+                            ann
+                            for ann in annotations
+                            if not _is_generic_exit_annotation(ann)
+                            and _annotation_fingerprint(entity_key, ann)
+                            not in seen_anns
+                        ]
+                        new_entity_keys.add(entity_key)
+                        for ann in annotations:
+                            new_annotation_fps.add(
+                                _annotation_fingerprint(entity_key, ann)
+                            )
+                        if not had_prior_ann(entity_key) or unseen_specific:
+                            log_tail, log_note = _fetch_job_log_tail(
+                                target.repo,
+                                run_id,
+                                job_id,
+                                max_lines=config.log_tail,
+                                runner=runner,
+                            )
+                            first_step = failed_steps[0] if failed_steps else {}
+                            new_alerts.append(
+                                FailureAlert(
+                                    entity_key=entity_key,
+                                    kind="job_failure",
+                                    name=job_name,
+                                    conclusion=job_conclusion,
+                                    workflow=run_name,
+                                    job_id=job_id,
+                                    run_id=run_id,
+                                    step_name=str(first_step.get("name") or ""),
+                                    step_number=first_step.get("number"),
+                                    url=job_url,
+                                    annotations=(
+                                        unseen_specific
+                                        if had_prior_ann(entity_key)
+                                        else annotations
+                                    ),
+                                    log_tail=log_tail,
+                                    log_note=log_note,
+                                )
+                            )
+                else:
+                    counts["passed"] += 1
+                    run_passed += 1
+                continue
+
+            run_all_ok = False
+            counts["pending"] += 1
+            running_jobs.append(qualified_name)
+            if config.strict_job_only:
+                continue
+
+            if failed_steps:
+                all_failed_entities.add(entity_key)
+                if entity_key not in seen_entities:
+                    annotations = (
+                        _fetch_failure_annotations(
+                            target.repo,
+                            job_id,
+                            allow_generic_only=False,
+                            runner=runner,
+                        )
+                        if annotations_count > 0
+                        else []
+                    )
+                    unseen_anns = [
+                        ann
+                        for ann in annotations
+                        if _annotation_fingerprint(entity_key, ann) not in seen_anns
+                    ]
+                    new_entity_keys.add(entity_key)
+                    for ann in annotations:
+                        new_annotation_fps.add(_annotation_fingerprint(entity_key, ann))
+                    if not had_prior_ann(entity_key) or unseen_anns:
+                        first_step = failed_steps[0]
+                        new_alerts.append(
+                            FailureAlert(
+                                entity_key=entity_key,
+                                kind="step_failure",
+                                name=job_name,
+                                conclusion=str(
+                                    first_step.get("conclusion") or "failure"
+                                ),
+                                workflow=run_name,
+                                job_id=job_id,
+                                run_id=run_id,
+                                step_name=str(first_step.get("name") or ""),
+                                step_number=first_step.get("number"),
+                                url=job_url,
+                                annotations=unseen_anns or annotations,
+                            )
+                        )
+            elif annotations_count > 0:
+                annotations = _fetch_failure_annotations(
+                    target.repo,
+                    job_id,
+                    allow_generic_only=False,
+                    runner=runner,
+                )
+                unseen_anns = [
+                    ann
+                    for ann in annotations
+                    if _annotation_fingerprint(entity_key, ann) not in seen_anns
+                ]
+                if unseen_anns:
+                    all_failed_entities.add(entity_key)
+                    for ann in unseen_anns:
+                        new_annotation_fps.add(_annotation_fingerprint(entity_key, ann))
+                    new_alerts.append(
+                        FailureAlert(
+                            entity_key=entity_key,
+                            kind="annotation_failure",
+                            name=job_name,
+                            conclusion="failure",
+                            workflow=run_name,
+                            job_id=job_id,
+                            run_id=run_id,
+                            url=job_url,
+                            annotations=unseen_anns,
+                        )
+                    )
+
+        if run_all_ok and run_total == run_passed:
+            completed_ok_runs[run_id] = {
+                "total": run_total,
+                "passed": run_passed,
+                "job_ids": run_job_ids,
+            }
+
+    if target.kind != "run":
+        for cr in check_runs:
+            cr_id = cr.get("id")
+            if not isinstance(cr_id, int) or cr_id in observed_job_ids:
+                continue
+            cr_url = str(cr.get("details_url") or cr.get("html_url") or "")
+            run_match = ACTIONS_RUN_URL_RE.search(cr_url)
+            if run_match and int(run_match.group(1)) in observed_run_ids:
+                continue
+            cr_name = str(cr.get("name") or f"check-{cr_id}")
+            if _matches_any(cr_name, config.ignore_checks):
+                continue
+            app_slug = str(((cr.get("app") or {}).get("slug")) or "")
+            entity_key = (
+                f"job:{cr_id}" if app_slug == "github-actions" else f"check:{cr_id}"
+            )
+            cr_status = str(cr.get("status") or "")
+            cr_conclusion = str(cr.get("conclusion") or "")
+            annotations_count = int(
+                ((cr.get("output") or {}).get("annotations_count")) or 0
+            )
+            counts["total"] += 1
+
+            if cr_status == "completed":
+                if cr_conclusion in failure_conclusions:
+                    annotations = (
+                        _fetch_failure_annotations(
+                            target.repo,
+                            cr_id,
+                            allow_generic_only=True,
+                            runner=runner,
+                        )
+                        if entity_key not in seen_entities and annotations_count > 0
+                        else []
+                    )
+                    if (
+                        cr_conclusion == "cancelled"
+                        and not config.ignore_cancelled
+                        and _is_concurrency_cancel_annotations(annotations)
+                    ):
+                        counts["total"] -= 1
+                        continue
+                    all_failed_entities.add(entity_key)
+                    counts["failed"] += 1
+                    if entity_key not in seen_entities:
+                        unseen_specific = [
+                            ann
+                            for ann in annotations
+                            if not _is_generic_exit_annotation(ann)
+                            and _annotation_fingerprint(entity_key, ann)
+                            not in seen_anns
+                        ]
+                        new_entity_keys.add(entity_key)
+                        for ann in annotations:
+                            new_annotation_fps.add(
+                                _annotation_fingerprint(entity_key, ann)
+                            )
+                        if not had_prior_ann(entity_key) or unseen_specific:
+                            new_alerts.append(
+                                FailureAlert(
+                                    entity_key=entity_key,
+                                    kind="check_failure",
+                                    name=cr_name,
+                                    conclusion=cr_conclusion,
+                                    url=cr_url,
+                                    annotations=(
+                                        unseen_specific
+                                        if had_prior_ann(entity_key)
+                                        else annotations
+                                    ),
+                                    description=str(
+                                        ((cr.get("output") or {}).get("title")) or ""
+                                    ),
+                                )
+                            )
+                else:
+                    counts["passed"] += 1
+            else:
+                counts["pending"] += 1
+                running_jobs.append(cr_name)
+                if not config.strict_job_only and annotations_count > 0:
+                    annotations = _fetch_failure_annotations(
+                        target.repo,
+                        cr_id,
+                        allow_generic_only=False,
+                        runner=runner,
+                    )
+                    unseen_anns = [
+                        ann
+                        for ann in annotations
+                        if _annotation_fingerprint(entity_key, ann) not in seen_anns
+                    ]
+                    if unseen_anns:
+                        all_failed_entities.add(entity_key)
+                        for ann in unseen_anns:
+                            new_annotation_fps.add(
+                                _annotation_fingerprint(entity_key, ann)
+                            )
+                        new_alerts.append(
+                            FailureAlert(
+                                entity_key=entity_key,
+                                kind="annotation_failure",
+                                name=cr_name,
+                                conclusion="failure",
+                                url=cr_url,
+                                annotations=unseen_anns,
+                            )
+                        )
+
+        status_payload = _gh_api_json(
+            f"repos/{target.repo}/commits/{target.sha}/status", runner=runner
+        )
+        seen_contexts: set[str] = set()
+        raw_statuses = (
+            (status_payload.get("statuses") or [])
+            if isinstance(status_payload, dict)
+            else []
+        )
+        for st in raw_statuses:
+            if not isinstance(st, dict):
+                continue
+            context = str(st.get("context") or "")
+            if (
+                not context
+                or context in seen_contexts
+                or _matches_any(context, config.ignore_checks)
+            ):
+                continue
+            seen_contexts.add(context)
+            state = str(st.get("state") or "")
+            st_token = str(st.get("id") or st.get("updated_at") or state)
+            entity_key = f"status:{context}:{st_token}"
+            counts["total"] += 1
+
+            if state in {"failure", "error"}:
+                all_failed_entities.add(entity_key)
+                counts["failed"] += 1
+                if entity_key not in seen_entities:
+                    new_entity_keys.add(entity_key)
+                    new_alerts.append(
+                        FailureAlert(
+                            entity_key=entity_key,
+                            kind="status_failure",
+                            name=context,
+                            conclusion=state,
+                            url=str(st.get("target_url") or ""),
+                            description=str(st.get("description") or ""),
+                        )
+                    )
+            elif state == "pending":
+                counts["pending"] += 1
+                running_jobs.append(context)
+            else:
+                counts["passed"] += 1
+
+    summary = {
+        **counts,
+        "early_failed_entities": len(all_failed_entities),
+        "running_jobs": running_jobs,
+        "_new_entity_keys": sorted(new_entity_keys),
+        "_new_annotation_fps": sorted(new_annotation_fps),
+    }
+    return new_alerts, all_failed_entities, summary
+
+
+def _format_text_event(payload: dict[str, Any]) -> str:
+    """Format an event dictionary as concise human/agent-readable text."""
+    event = payload.get("event", "")
+    repo = payload.get("repo", "")
+    sha_short = str(payload.get("sha", ""))[:8]
+    summary = payload.get("summary") or {}
+
+    if event == "watch_started":
+        return f"[ci-watch] watching {repo}@{sha_short} (mode={payload.get('mode')})"
+    if event == "superseded":
+        return (
+            f"[ci-watch] superseded: head moved from {str(payload.get('old_sha', ''))[:8]} "
+            f"to {str(payload.get('new_sha', ''))[:8]}"
+        )
+    if event == "early_failure":
+        lines = [
+            (
+                f"[ci-watch] EARLY FAILURE on {repo}@{sha_short} "
+                f"(pending={summary.get('pending', 0)}, passed={summary.get('passed', 0)}, "
+                f"failed_entities={summary.get('early_failed_entities', 0)})"
+            )
+        ]
+        for item in payload.get("failures", []):
+            header = f"  - [{item.get('kind')}] {item.get('name')} ({item.get('conclusion')})"
+            if item.get("step_name"):
+                header += f" at step '{item['step_name']}'"
+            if item.get("url"):
+                header += f" -> {item['url']}"
+            lines.append(header)
+            if item.get("description"):
+                lines.append(f"    detail: {item['description']}")
+            for ann in item.get("annotations", []):
+                loc = ann.get("path") or "<unknown>"
+                if ann.get("start_line"):
+                    loc += f":{ann['start_line']}"
+                msg = str(ann.get("message") or ann.get("title") or "").strip()
+                lines.append(f"    annotation: {loc} — {msg}")
+            if item.get("log_tail"):
+                lines.append("    log_tail:")
+                for log_line in str(item["log_tail"]).splitlines():
+                    lines.append(f"      {log_line}")
+            elif item.get("log_note"):
+                lines.append(f"    log_note: {item['log_note']}")
+        if payload.get("resume_command"):
+            lines.append(f"  resume: {payload['resume_command']}")
+        return "\n".join(lines)
+    if event == "all_passed":
+        return (
+            f"[ci-watch] ALL PASSED on {repo}@{sha_short} "
+            f"({summary.get('passed', 0)}/{summary.get('total', 0)} checks)"
+        )
+    if event == "completed_with_failures":
+        return (
+            f"[ci-watch] COMPLETED WITH FAILURES on {repo}@{sha_short} "
+            f"(passed={summary.get('passed', 0)}, failed_entities={summary.get('early_failed_entities', 0)})"
+        )
+    if event in {"timeout", "no_checks_appeared"}:
+        return (
+            f"[ci-watch] {event.upper()} on {repo}@{sha_short} "
+            f"(total={summary.get('total', 0)}, pending={summary.get('pending', 0)})"
+        )
+    return json.dumps(payload)
+
+
+def _emit_event(
+    payload: dict[str, Any],
+    *,
+    json_output: bool,
+    out: Any,
+) -> None:
+    """Write an event as JSON/NDJSON or formatted text and flush immediately."""
+    if json_output:
+        out.write(json.dumps(payload) + "\n")
+    else:
+        out.write(_format_text_event(payload) + "\n")
+    out.flush()
+
+
+def watch_ci(
+    target: WatchTarget,
+    config: WatchConfig,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+    out: Any = None,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Run the early-alert CI watch loop and return ``(exit_code, emitted_events)``."""
+    stream_out = out if out is not None else sys.stdout
+    seen_entities, seen_annotations = load_state_file(
+        config.state_file, target.repo, target.sha
+    )
+    known_failed_entities: set[str] = set(seen_entities)
+    for fp in seen_annotations:
+        entity_key = _entity_from_annotation_fp(fp)
+        if entity_key:
+            known_failed_entities.add(entity_key)
+
+    completed_ok_runs: dict[int, dict[str, Any]] = {}
+    cancelled_first_seen: dict[str, float] = {}
+    emitted_events: list[dict[str, Any]] = []
+    start_time = clock()
+    settled_once = False
+
+    def emit(payload: dict[str, Any]) -> None:
+        emitted_events.append(payload)
+        _emit_event(payload, json_output=config.json_output, out=stream_out)
+
+    if config.mode == "stream":
+        emit(
+            {
+                "event": "watch_started",
+                "repo": target.repo,
+                "target_kind": target.kind,
+                "sha": target.sha,
+                "pr_number": target.pr_number,
+                "run_id": target.run_id,
+                "branch": target.branch,
+                "mode": config.mode,
+            }
+        )
+
+    while True:
+        new_sha = check_superseded(target, runner=runner)
+        if new_sha is not None:
+            emit(
+                {
+                    "event": "superseded",
+                    "repo": target.repo,
+                    "target_kind": target.kind,
+                    "old_sha": target.sha,
+                    "new_sha": new_sha,
+                }
+            )
+            return EXIT_SUPERSEDED, emitted_events
+
+        new_alerts, all_failed_entities, raw_summary = collect_snapshot(
+            target,
+            config,
+            seen_entities,
+            completed_ok_runs,
+            seen_annotations=seen_annotations,
+            runner=runner,
+        )
+        new_entity_keys = set(raw_summary.pop("_new_entity_keys", []))
+        new_annotation_fps = set(raw_summary.pop("_new_annotation_fps", []))
+
+        immediate_alerts = [
+            alert for alert in new_alerts if alert.conclusion != "cancelled"
+        ]
+        cancelled_alerts = [
+            alert for alert in new_alerts if alert.conclusion == "cancelled"
+        ]
+        active_cancelled_keys = {alert.entity_key for alert in cancelled_alerts}
+        for stale_key in list(cancelled_first_seen):
+            if stale_key not in active_cancelled_keys:
+                cancelled_first_seen.pop(stale_key, None)
+
+        now = clock()
+        confirmed_alerts: list[FailureAlert] = []
+        deferred_keys: set[str] = set()
+        for alert in cancelled_alerts:
+            first_seen = cancelled_first_seen.setdefault(alert.entity_key, now)
+            if (
+                config.settle_seconds <= 0
+                or (now - first_seen) >= config.settle_seconds
+            ):
+                confirmed_alerts.append(alert)
+            else:
+                deferred_keys.add(alert.entity_key)
+
+        if deferred_keys:
+            new_entity_keys -= deferred_keys
+            all_failed_entities = all_failed_entities - deferred_keys
+            new_annotation_fps = {
+                fp
+                for fp in new_annotation_fps
+                if _entity_from_annotation_fp(fp) not in deferred_keys
+            }
+
+        emit_alerts = [*immediate_alerts, *confirmed_alerts]
+        seen_entities.update(new_entity_keys)
+        seen_annotations.update(new_annotation_fps)
+        known_failed_entities.update(all_failed_entities)
+
+        if new_entity_keys or new_annotation_fps:
+            save_state_file(
+                config.state_file,
+                target.repo,
+                target.sha,
+                seen_entities,
+                seen_annotations,
+            )
+
+        summary_with_known = {
+            **raw_summary,
+            "early_failed_entities": len(known_failed_entities),
+        }
+
+        if emit_alerts:
+            for alert in emit_alerts:
+                known_failed_entities.add(alert.entity_key)
+            summary_with_known["early_failed_entities"] = len(known_failed_entities)
+            emit(
+                {
+                    "event": "early_failure",
+                    "repo": target.repo,
+                    "target_kind": target.kind,
+                    "sha": target.sha,
+                    "still_running": raw_summary["pending"] > 0,
+                    "failures": [asdict(alert) for alert in emit_alerts],
+                    "summary": summary_with_known,
+                    "resume_command": _build_resume_command(target, config),
+                }
+            )
+            if config.mode == "fail-fast":
+                return EXIT_FAILURE, emitted_events
+
+        elapsed = clock() - start_time
+        checks_ready = (
+            raw_summary["total"] > 0 and raw_summary["total"] >= config.expected_checks
+        )
+
+        if not checks_ready:
+            if elapsed >= config.startup_grace:
+                event_name = (
+                    "no_checks_appeared" if raw_summary["total"] == 0 else "timeout"
+                )
+                emit(
+                    {
+                        "event": event_name,
+                        "repo": target.repo,
+                        "target_kind": target.kind,
+                        "sha": target.sha,
+                        "elapsed_seconds": round(elapsed, 2),
+                        "summary": summary_with_known,
+                    }
+                )
+                return EXIT_TIMEOUT, emitted_events
+        elif raw_summary["pending"] == 0:
+            if deferred_keys and elapsed < config.timeout:
+                sleep_fn(
+                    min(
+                        config.interval,
+                        config.settle_seconds,
+                        config.timeout - elapsed,
+                    )
+                )
+                continue
+            if (
+                elapsed < config.startup_grace
+                and config.settle_seconds > 0
+                and not settled_once
+            ):
+                settled_once = True
+                sleep_fn(min(config.interval, config.settle_seconds))
+                continue
+
+            if known_failed_entities:
+                emit(
+                    {
+                        "event": "completed_with_failures",
+                        "repo": target.repo,
+                        "target_kind": target.kind,
+                        "sha": target.sha,
+                        "elapsed_seconds": round(elapsed, 2),
+                        "failed_entities": sorted(known_failed_entities),
+                        "summary": summary_with_known,
+                    }
+                )
+                return EXIT_FAILURE, emitted_events
+
+            emit(
+                {
+                    "event": "all_passed",
+                    "repo": target.repo,
+                    "target_kind": target.kind,
+                    "sha": target.sha,
+                    "elapsed_seconds": round(elapsed, 2),
+                    "summary": summary_with_known,
+                }
+            )
+            return EXIT_ALL_PASSED, emitted_events
+
+        if elapsed >= config.timeout:
+            emit(
+                {
+                    "event": "timeout",
+                    "repo": target.repo,
+                    "target_kind": target.kind,
+                    "sha": target.sha,
+                    "elapsed_seconds": round(elapsed, 2),
+                    "summary": summary_with_known,
+                }
+            )
+            return EXIT_TIMEOUT, emitted_events
+
+        remaining = max(0.0, config.timeout - elapsed)
+        sleep_step = (
+            min(config.interval, config.settle_seconds, remaining)
+            if deferred_keys and config.settle_seconds > 0
+            else min(config.interval, remaining)
+        )
+        sleep_fn(sleep_step)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the CLI argument parser for ``ci-watch``."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Watch GitHub CI runs and emit early alerts on live failure annotations, "
+            "failed steps inside running jobs, completed failed jobs, or commit statuses."
+        )
+    )
+    parser.add_argument(
+        "--repo",
+        help="Target GitHub repository in OWNER/REPO format (default: current repo via gh).",
+    )
+    target_group = parser.add_mutually_exclusive_group()
+    target_group.add_argument("--pr", type=int, help="Pull request number to watch.")
+    target_group.add_argument(
+        "--run", type=int, help="GitHub Actions workflow run ID to watch."
+    )
+    target_group.add_argument(
+        "--branch", help="Branch name whose head commit CI to watch."
+    )
+    target_group.add_argument(
+        "--sha", help="Commit SHA (full or abbreviated) to watch."
+    )
+
+    parser.add_argument(
+        "--mode",
+        choices=("fail-fast", "stream"),
+        default="fail-fast",
+        help="fail-fast exits on first new failure alert; stream emits NDJSON alerts until CI finishes.",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=10.0,
+        help="Polling interval in seconds (default: 10).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=1800.0,
+        help="Maximum watch duration in seconds (default: 1800).",
+    )
+    parser.add_argument(
+        "--startup-grace",
+        type=float,
+        default=45.0,
+        help="Seconds to wait for initial checks to register before timing out (default: 45).",
+    )
+    parser.add_argument(
+        "--settle-seconds",
+        type=float,
+        default=5.0,
+        help="Re-poll grace window before declaring completion during startup_grace (default: 5).",
+    )
+    parser.add_argument(
+        "--expected-checks",
+        type=int,
+        default=0,
+        help="Minimum number of checks/jobs expected before completion can be declared (default: 0).",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        help="Path to JSON cursor file tracking alerted entity/annotation keys for resumable fail-fast watches.",
+    )
+    parser.add_argument(
+        "--ignore-check",
+        action="append",
+        default=[],
+        help="Regex matching check/job/status names to ignore (repeatable).",
+    )
+    parser.add_argument(
+        "--ignore-step",
+        action="append",
+        default=[],
+        help="Regex matching step names to ignore for early step-failure alerts (repeatable).",
+    )
+    parser.add_argument(
+        "--strict-job-only",
+        action="store_true",
+        help="Disable in-progress step and annotation alerts; alert only on completed failures.",
+    )
+    parser.add_argument(
+        "--ignore-cancelled",
+        action="store_true",
+        help="Do not treat cancelled checks/steps as failures.",
+    )
+    parser.add_argument(
+        "--log-tail",
+        type=int,
+        default=60,
+        help="Cleaned log lines to attach for completed failed jobs; 0 disables log fetch (default: 60).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON (single object in fail-fast, NDJSON lines in stream mode).",
+    )
+    return parser
+
+
+def _validate_args(args: argparse.Namespace) -> WatchConfig:
+    """Validate CLI arguments and compile regex filters into a :class:`WatchConfig`."""
+    if args.interval <= 0:
+        raise CiWatchError("--interval must be > 0")
+    if args.timeout <= 0:
+        raise CiWatchError("--timeout must be > 0")
+    if args.startup_grace < 0:
+        raise CiWatchError("--startup-grace must be >= 0")
+    if args.settle_seconds < 0:
+        raise CiWatchError("--settle-seconds must be >= 0")
+    if args.expected_checks < 0:
+        raise CiWatchError("--expected-checks must be >= 0")
+    if args.log_tail < 0:
+        raise CiWatchError("--log-tail must be >= 0")
+
+    try:
+        ignore_checks = tuple(re.compile(pattern) for pattern in args.ignore_check)
+        ignore_steps = tuple(re.compile(pattern) for pattern in args.ignore_step)
+    except re.error as exc:
+        raise CiWatchError(f"Invalid regex filter: {exc}") from exc
+
+    return WatchConfig(
+        mode=args.mode,
+        interval=args.interval,
+        timeout=args.timeout,
+        startup_grace=args.startup_grace,
+        settle_seconds=args.settle_seconds,
+        expected_checks=args.expected_checks,
+        state_file=args.state_file,
+        ignore_checks=ignore_checks,
+        ignore_steps=ignore_steps,
+        strict_job_only=args.strict_job_only,
+        ignore_cancelled=args.ignore_cancelled,
+        log_tail=args.log_tail,
+        json_output=args.json,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        config = _validate_args(args)
+        target = resolve_target(
+            repo=args.repo,
+            pr=args.pr,
+            run_id=args.run,
+            branch=args.branch,
+            sha=args.sha,
+        )
+        rc, _ = watch_ci(target, config)
+        return rc
+    except CiWatchError as exc:
+        if args.json:
+            sys.stdout.write(json.dumps({"event": "error", "error": str(exc)}) + "\n")
+            sys.stdout.flush()
+        else:
+            sys.stderr.write(f"error: {exc}\n")
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

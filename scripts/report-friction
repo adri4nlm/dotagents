@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Record and inspect harness friction events in JSONL format."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import sys
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+CATEGORIES: tuple[str, ...] = (
+    "env",
+    "credential",
+    "tool",
+    "hook",
+    "skill",
+    "permission",
+    "other",
+)
+DEFAULT_LIMIT = 20
+CONTAINER_ENV_VARS: tuple[str, ...] = (
+    "DEVCONTAINER",
+    "REMOTE_CONTAINERS",
+    "DOTAGENTS_AGENT_HOME",
+)
+
+
+def default_log_file() -> Path:
+    """Return the default harness friction JSONL path under $HOME."""
+    home = os.environ.get("HOME")
+    base = Path(home) if home else Path.home()
+    return base / ".agents" / "logs" / "harness-friction.jsonl"
+
+
+def detect_container(
+    env: Mapping[str, str] | None = None,
+    dockerenv_path: Path = Path("/.dockerenv"),
+) -> bool:
+    """Detect whether the current process runs inside a container or sandbox."""
+    environ = os.environ if env is None else env
+    if dockerenv_path.exists():
+        return True
+    return any(bool(environ.get(var)) for var in CONTAINER_ENV_VARS)
+
+
+def build_entry(
+    *,
+    category: str,
+    summary: str,
+    details: str | None = None,
+    repo: str | None = None,
+    cwd: str | None = None,
+    host: str | None = None,
+    container: bool | None = None,
+    ts: str | None = None,
+) -> dict[str, Any]:
+    """Build a friction log record matching the canonical JSONL schema."""
+    resolved_ts = (
+        ts
+        if ts is not None
+        else datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    )
+    resolved_host = host if host is not None else socket.gethostname()
+    resolved_container = detect_container() if container is None else container
+    resolved_cwd = cwd if cwd is not None else os.getcwd()
+    return {
+        "ts": resolved_ts,
+        "host": resolved_host,
+        "container": resolved_container,
+        "cwd": resolved_cwd,
+        "repo": repo,
+        "category": category,
+        "summary": summary,
+        "details": details,
+    }
+
+
+def append_entry(log_file: Path, entry: Mapping[str, Any]) -> None:
+    """Append a single compact JSONL record, creating parent directories."""
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(dict(entry), separators=(",", ":"), ensure_ascii=False)
+    with log_file.open("a", encoding="utf-8") as fh:
+        fh.write(f"{line}\n")
+
+
+def read_entries(
+    log_file: Path,
+    *,
+    limit: int = DEFAULT_LIMIT,
+    category: str | None = None,
+) -> list[dict[str, Any]]:
+    """Read up to the last ``limit`` friction entries from ``log_file``."""
+    if not log_file.exists():
+        return []
+    entries: list[dict[str, Any]] = []
+    with log_file.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            parsed = json.loads(line)
+            if not isinstance(parsed, dict):
+                continue
+            if category is not None and parsed.get("category") != category:
+                continue
+            entries.append(parsed)
+    if limit <= 0:
+        return []
+    return entries[-limit:]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create the CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="report-friction",
+        description="Log or list harness friction events in compact JSONL.",
+    )
+    parser.add_argument(
+        "--category",
+        choices=CATEGORIES,
+        help="Friction category.",
+    )
+    parser.add_argument(
+        "--summary",
+        help="Short one-line description of the friction.",
+    )
+    parser.add_argument(
+        "--details",
+        default=None,
+        help="Optional longer context, command output, or workaround details.",
+    )
+    parser.add_argument(
+        "--repo",
+        default=None,
+        help="Optional repository identifier (e.g., owner/repo).",
+    )
+    parser.add_argument(
+        "--log-file",
+        type=Path,
+        default=None,
+        help="JSONL log path (default: $HOME/.agents/logs/harness-friction.jsonl).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_entries",
+        help="List recent friction entries instead of appending.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=DEFAULT_LIMIT,
+        help=f"Maximum entries to show with --list (default: {DEFAULT_LIMIT}).",
+    )
+    return parser
+
+
+def format_human_entry(entry: Mapping[str, Any]) -> str:
+    """Format one entry as a concise human-readable line."""
+    ts = entry.get("ts", "")
+    category = entry.get("category", "other")
+    location = entry.get("repo") or entry.get("cwd") or ""
+    summary = entry.get("summary", "")
+    details = entry.get("details")
+    base = f"{ts} [{category}]"
+    if location:
+        base += f" ({location})"
+    base += f" {summary}"
+    if details:
+        base += f" -- {details}"
+    return base
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the report-friction CLI."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.limit < 0:
+        parser.error("--limit must be >= 0")
+
+    log_file: Path = args.log_file if args.log_file is not None else default_log_file()
+
+    if args.list_entries:
+        entries = read_entries(log_file, limit=args.limit, category=args.category)
+        if args.json:
+            print(json.dumps(entries, separators=(",", ":"), ensure_ascii=False))
+        elif not entries:
+            print("No friction entries found.")
+        else:
+            for entry in entries:
+                print(format_human_entry(entry))
+        return 0
+
+    if not args.category:
+        parser.error("--category is required unless --list is specified")
+    if not args.summary or not args.summary.strip():
+        parser.error("--summary is required unless --list is specified")
+
+    entry = build_entry(
+        category=args.category,
+        summary=args.summary.strip(),
+        details=args.details,
+        repo=args.repo,
+    )
+    append_entry(log_file, entry)
+    if args.json:
+        print(json.dumps(entry, separators=(",", ":"), ensure_ascii=False))
+    else:
+        print(f"Logged [{entry['category']}] friction entry to {log_file}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

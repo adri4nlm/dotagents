@@ -1,0 +1,132 @@
+{
+  "version": 1,
+  "external": {
+    "cc-skills-golang": {
+      "path": "external/cc-skills-golang",
+      "url": "https://github.com/samber/cc-skills-golang.git",
+      "pinned_commit": "123defac7bf3b6ca355652d1d8b8928f63df2f25",
+      "skills_subdir": "skills",
+      "license": "MIT",
+      "audited_at": "2026-12-11",
+      "allowed_executables": [],
+      "allowed_exfil_domains": [
+        "skills/golang-samber-slog/references/backend-handlers.md:webhook.site"
+      ],
+      "notes": "samber/cc-skills-golang 43-skill Go suite pinned at audited commit 123defa"
+    },
+    "apollographql-skills": {
+      "path": "external/apollographql-skills",
+      "url": "https://github.com/apollographql/skills.git",
+      "pinned_commit": "02e1fc572a830921a7109d34b566289d05117389",
+      "skills_subdir": "skills",
+      "include": [
+        "rust-best-practices"
+      ],
+      "license": "MIT",
+      "audited_at": "2026-12-11",
+      "allowed_executables": [],
+      "notes": "apollographql/skills pinned at 02e1fc5; allowlisted to rust-best-practices only"
+    },
+    "astral-agent-plugins": {
+      "path": "external/astral-agent-plugins",
+      "url": "https://github.com/astral-sh/agent-plugins.git",
+      "pinned_commit": "5909ea5a409ca1c5cd089c5129fcd0c3467cf67f",
+      "skills_subdir": "plugins/astral/skills",
+      "include": [
+        "ruff",
+        "ty",
+        "uv"
+      ],
+      "license": "Apache-2.0",
+      "audited_at": "2026-12-11",
+      "allowed_executables": [],
+      "notes": "astral-sh/agent-plugins pinned at 5909ea5 (ruff, ty, uv)"
+    },
+    "unslop": {
+      "path": "external/unslop",
+      "url": "https://github.com/heydamir/unslop.git",
+      "pinned_commit": "3e8d27c9469ea62fd28fff3a03a9c76f47e3d174",
+      "skills_subdir": "skills",
+      "include": [
+        "unslop"
+      ],
+      "license": "CC-BY-4.0",
+      "audited_at": "2026-12-11",
+      "allowed_executables": [
+        "skills/unslop/scripts/snapshot.mjs",
+        "skills/unslop/scripts/story-path.mjs",
+        "skills/unslop/scripts/story.mjs"
+      ],
+      "notes": "heydamir/unslop pinned at 3e8d27c"
+    },
+    "vercel-agent-skills": {
+      "path": "external/vercel-agent-skills",
+      "url": "https://github.com/vercel-labs/agent-skills.git",
+      "pinned_commit": "5a37a6329fbad3666c3207392a6a7c0110e92efb",
+      "skills_subdir": "skills",
+      "include": [
+        "react-best-practices",
+        "composition-patterns",
+        "web-design-guidelines"
+      ],
+      "license": "MIT",
+      "audited_at": "2026-12-11",
+      "allowed_executables": [],
+      "notes": "vercel-labs/agent-skills pinned at 5a37a63; allowlisted to react-best-practices, composition-patterns, web-design-guidelines"
+    }
+  },
+  "profiles": {
+    "go": {
+      "description": "Go engineering suite (samber/cc-skills-golang, 43 pinned skills)",
+      "sources": [
+        {
+          "type": "external",
+          "external": "cc-skills-golang"
+        }
+      ],
+      "exclude": []
+    },
+    "rust": {
+      "description": "Rust idiomatic & competitive optimization skills",
+      "sources": [
+        {
+          "type": "external",
+          "external": "apollographql-skills"
+        },
+        {
+          "type": "local",
+          "path": "profiles/rust"
+        }
+      ],
+      "exclude": []
+    },
+    "python": {
+      "description": "Python toolchain skills (uv, ruff, ty)",
+      "sources": [
+        {
+          "type": "external",
+          "external": "astral-agent-plugins"
+        }
+      ],
+      "exclude": []
+    },
+    "frontend": {
+      "description": "Frontend, TypeScript, React, Tailwind & UI craft skills",
+      "sources": [
+        {
+          "type": "external",
+          "external": "unslop"
+        },
+        {
+          "type": "external",
+          "external": "vercel-agent-skills"
+        },
+        {
+          "type": "local",
+          "path": "profiles/frontend"
+        }
+      ],
+      "exclude": []
+    }
+  }
+}

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rust Competitive Optimization"
+  short_description: "Measure-first workflow for ultra-fast Rust contest code."
+  default_prompt: "Use this skill to optimize a Rust competitive-programming solution by profiling hotspots, prioritizing the true bottleneck, validating aggressive changes, and pushing for leaderboard-grade runtimes."
