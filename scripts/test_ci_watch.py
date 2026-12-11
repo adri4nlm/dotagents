@@ -692,10 +692,10 @@ class CiWatchTests(unittest.TestCase):
             self.assertEqual([e["event"] for e in ev3], ["completed_with_failures"])
 
     def test_legacy_status_failure_and_empty_pending_status_ignored(self) -> None:
-        target = ci_watch.WatchTarget(repo="example/.github", kind="sha", sha=FULL_SHA)
+        target = ci_watch.WatchTarget(repo="example/repo", kind="sha", sha=FULL_SHA)
         runner_pass = RouteRunner(
             {
-                f"repos/example/.github/commits/{FULL_SHA}/check-runs?per_page=100&page=1": {
+                f"repos/example/repo/commits/{FULL_SHA}/check-runs?per_page=100&page=1": {
                     "total_count": 1,
                     "check_runs": [
                         {
@@ -708,7 +708,7 @@ class CiWatchTests(unittest.TestCase):
                         }
                     ],
                 },
-                f"repos/example/.github/actions/runs?head_sha={FULL_SHA}&per_page=100&page=1": {
+                f"repos/example/repo/actions/runs?head_sha={FULL_SHA}&per_page=100&page=1": {
                     "total_count": 1,
                     "workflow_runs": [
                         {
@@ -719,7 +719,7 @@ class CiWatchTests(unittest.TestCase):
                         }
                     ],
                 },
-                "repos/example/.github/actions/runs/22/jobs?per_page=100&page=1": {
+                "repos/example/repo/actions/runs/22/jobs?per_page=100&page=1": {
                     "total_count": 1,
                     "jobs": [
                         {
@@ -731,7 +731,7 @@ class CiWatchTests(unittest.TestCase):
                         }
                     ],
                 },
-                f"repos/example/.github/commits/{FULL_SHA}/status": _ok_status(),
+                f"repos/example/repo/commits/{FULL_SHA}/status": _ok_status(),
             }
         )
         clock = FakeClock()
@@ -748,17 +748,17 @@ class CiWatchTests(unittest.TestCase):
 
         runner_fail = RouteRunner(
             {
-                f"repos/example/.github/commits/{FULL_SHA}/check-runs?per_page=100&page=1": {
+                f"repos/example/repo/commits/{FULL_SHA}/check-runs?per_page=100&page=1": {
                     "total_count": 0,
                     "check_runs": [],
                 },
-                f"repos/example/.github/actions/runs?head_sha={FULL_SHA}&per_page=100&page=1": {
+                f"repos/example/repo/actions/runs?head_sha={FULL_SHA}&per_page=100&page=1": {
                     "total_count": 1,
                     "workflow_runs": [
                         {"id": 23, "name": "CI", "status": "in_progress"}
                     ],
                 },
-                "repos/example/.github/actions/runs/23/jobs?per_page=100&page=1": {
+                "repos/example/repo/actions/runs/23/jobs?per_page=100&page=1": {
                     "total_count": 1,
                     "jobs": [
                         {
@@ -769,7 +769,7 @@ class CiWatchTests(unittest.TestCase):
                         }
                     ],
                 },
-                f"repos/example/.github/commits/{FULL_SHA}/status": {
+                f"repos/example/repo/commits/{FULL_SHA}/status": {
                     "state": "failure",
                     "statuses": [
                         {
@@ -777,7 +777,7 @@ class CiWatchTests(unittest.TestCase):
                             "context": "Merge Readiness Gate",
                             "state": "failure",
                             "description": "Blocked by ai:draft",
-                            "target_url": "https://github.com/example/.github/pull/1",
+                            "target_url": "https://github.com/example/repo/pull/1",
                         }
                     ],
                 },
@@ -798,7 +798,9 @@ class CiWatchTests(unittest.TestCase):
     def test_state_file_resume_dedup_completion_failure_and_sha_reset(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "watch-state.json"
-            target = ci_watch.WatchTarget(repo="example/backend", kind="sha", sha=FULL_SHA)
+            target = ci_watch.WatchTarget(
+                repo="example/backend", kind="sha", sha=FULL_SHA
+            )
 
             phase = {"step": 1}
 
@@ -1217,14 +1219,14 @@ class CiWatchTests(unittest.TestCase):
         self,
     ) -> None:
         target = ci_watch.WatchTarget(
-            repo="example/.github", kind="pr", sha=FULL_SHA, pr_number=68
+            repo="example/repo", kind="pr", sha=FULL_SHA, pr_number=68
         )
 
         # Case A: older run id=10 cancelled by concurrency while newer run id=20 succeeded.
         runner_superseded = RouteRunner(
             {
-                "repos/example/.github/pulls/68": {"head": {"sha": FULL_SHA}},
-                f"repos/example/.github/commits/{FULL_SHA}/check-runs?per_page=100&page=1": {
+                "repos/example/repo/pulls/68": {"head": {"sha": FULL_SHA}},
+                f"repos/example/repo/commits/{FULL_SHA}/check-runs?per_page=100&page=1": {
                     "total_count": 2,
                     "check_runs": [
                         {
@@ -1233,7 +1235,7 @@ class CiWatchTests(unittest.TestCase):
                             "status": "completed",
                             "conclusion": "cancelled",
                             "app": {"slug": "github-actions"},
-                            "details_url": "https://github.com/example/.github/actions/runs/10/job/100",
+                            "details_url": "https://github.com/example/repo/actions/runs/10/job/100",
                             "output": {"annotations_count": 0},
                         },
                         {
@@ -1242,12 +1244,12 @@ class CiWatchTests(unittest.TestCase):
                             "status": "completed",
                             "conclusion": "success",
                             "app": {"slug": "github-actions"},
-                            "details_url": "https://github.com/example/.github/actions/runs/20/job/200",
+                            "details_url": "https://github.com/example/repo/actions/runs/20/job/200",
                             "output": {"annotations_count": 0},
                         },
                     ],
                 },
-                f"repos/example/.github/actions/runs?head_sha={FULL_SHA}&per_page=100&page=1": {
+                f"repos/example/repo/actions/runs?head_sha={FULL_SHA}&per_page=100&page=1": {
                     "total_count": 2,
                     "workflow_runs": [
                         {
@@ -1268,7 +1270,7 @@ class CiWatchTests(unittest.TestCase):
                         },
                     ],
                 },
-                "repos/example/.github/actions/runs/20/jobs?per_page=100&page=1": {
+                "repos/example/repo/actions/runs/20/jobs?per_page=100&page=1": {
                     "total_count": 1,
                     "jobs": [
                         {
@@ -1280,7 +1282,7 @@ class CiWatchTests(unittest.TestCase):
                         }
                     ],
                 },
-                f"repos/example/.github/commits/{FULL_SHA}/status": _ok_status(),
+                f"repos/example/repo/commits/{FULL_SHA}/status": _ok_status(),
             }
         )
         rc, events = ci_watch.watch_ci(
@@ -1300,8 +1302,8 @@ class CiWatchTests(unittest.TestCase):
         # Case B: sole run id=30 of a workflow is cancelled -> must still alert.
         runner_sole_cancel = RouteRunner(
             {
-                "repos/example/.github/pulls/68": {"head": {"sha": FULL_SHA}},
-                f"repos/example/.github/commits/{FULL_SHA}/check-runs?per_page=100&page=1": {
+                "repos/example/repo/pulls/68": {"head": {"sha": FULL_SHA}},
+                f"repos/example/repo/commits/{FULL_SHA}/check-runs?per_page=100&page=1": {
                     "total_count": 1,
                     "check_runs": [
                         {
@@ -1310,12 +1312,12 @@ class CiWatchTests(unittest.TestCase):
                             "status": "completed",
                             "conclusion": "cancelled",
                             "app": {"slug": "github-actions"},
-                            "details_url": "https://github.com/example/.github/actions/runs/30/job/300",
+                            "details_url": "https://github.com/example/repo/actions/runs/30/job/300",
                             "output": {"annotations_count": 0},
                         }
                     ],
                 },
-                f"repos/example/.github/actions/runs?head_sha={FULL_SHA}&per_page=100&page=1": {
+                f"repos/example/repo/actions/runs?head_sha={FULL_SHA}&per_page=100&page=1": {
                     "total_count": 1,
                     "workflow_runs": [
                         {
@@ -1328,7 +1330,7 @@ class CiWatchTests(unittest.TestCase):
                         }
                     ],
                 },
-                "repos/example/.github/actions/runs/30/jobs?per_page=100&page=1": {
+                "repos/example/repo/actions/runs/30/jobs?per_page=100&page=1": {
                     "total_count": 1,
                     "jobs": [
                         {
@@ -1340,7 +1342,7 @@ class CiWatchTests(unittest.TestCase):
                         }
                     ],
                 },
-                f"repos/example/.github/commits/{FULL_SHA}/status": _ok_status(),
+                f"repos/example/repo/commits/{FULL_SHA}/status": _ok_status(),
             }
         )
         rc_sole, ev_sole = ci_watch.watch_ci(
@@ -1601,9 +1603,7 @@ class CiWatchTests(unittest.TestCase):
         self.assertEqual(clock_b.now, 5.0)
 
     def test_queued_workflow_run_not_double_counted_with_check_run(self) -> None:
-        target = ci_watch.WatchTarget(
-            repo="example/app", kind="sha", sha=FULL_SHA
-        )
+        target = ci_watch.WatchTarget(repo="example/app", kind="sha", sha=FULL_SHA)
         runner = RouteRunner(
             {
                 f"repos/example/app/commits/{FULL_SHA}/check-runs?per_page=100&page=1": {
@@ -1644,6 +1644,1261 @@ class CiWatchTests(unittest.TestCase):
         self.assertEqual(failed, set())
         self.assertEqual(summary["total"], 1)
         self.assertEqual(summary["pending"], 1)
+
+    def test_etag_if_none_match_and_304_cache_hit(self) -> None:
+        target = ci_watch.WatchTarget(
+            repo="example/backend", kind="pr", sha=FULL_SHA, pr_number=10
+        )
+        seen_if_none_match: list[str] = []
+        poll_counts: dict[str, int] = {}
+
+        def http_resp(
+            cmd: list[str],
+            status: str,
+            headers: dict[str, str],
+            body: Any,
+            *,
+            rc: int = 0,
+            stderr: str = "",
+        ) -> subprocess.CompletedProcess[str]:
+            hdr_lines = [
+                f"HTTP/2.0 {status}",
+                *[f"{k}: {v}" for k, v in headers.items()],
+            ]
+            body_text = body if isinstance(body, str) else json.dumps(body)
+            return subprocess.CompletedProcess(
+                cmd,
+                rc,
+                stdout="\r\n".join(hdr_lines) + "\r\n\r\n" + body_text,
+                stderr=stderr,
+            )
+
+        def runner(
+            cmd: list[str],
+            *,
+            check: bool = False,
+            capture_output: bool = True,
+            text: bool = True,
+        ) -> subprocess.CompletedProcess[str]:
+            endpoint = cmd[-1]
+            poll_counts[endpoint] = poll_counts.get(endpoint, 0) + 1
+            for idx, arg in enumerate(cmd):
+                if (
+                    arg == "-H"
+                    and idx + 1 < len(cmd)
+                    and cmd[idx + 1].startswith("If-None-Match:")
+                ):
+                    seen_if_none_match.append(cmd[idx + 1])
+
+            tick = poll_counts[endpoint]
+            base_headers = {
+                "X-Ratelimit-Remaining": "4990",
+                "X-Ratelimit-Resource": "core",
+            }
+            if endpoint == "repos/example/backend/pulls/10":
+                if tick == 2:
+                    return http_resp(
+                        cmd,
+                        "304 Not Modified",
+                        base_headers,
+                        "",
+                        rc=1,
+                        stderr="gh: HTTP 304",
+                    )
+                return http_resp(
+                    cmd,
+                    "200 OK",
+                    {**base_headers, "ETag": '"pr-etag-1"'},
+                    {"head": {"sha": FULL_SHA}},
+                )
+            if (
+                endpoint
+                == f"repos/example/backend/commits/{FULL_SHA}/check-runs?per_page=100&page=1"
+            ):
+                if tick == 2:
+                    return http_resp(
+                        cmd,
+                        "304 Not Modified",
+                        base_headers,
+                        "",
+                        rc=1,
+                        stderr="gh: HTTP 304",
+                    )
+                return http_resp(
+                    cmd,
+                    "200 OK",
+                    {**base_headers, "ETag": 'W/"cr-etag-1"'},
+                    {"total_count": 0, "check_runs": []},
+                )
+            if (
+                endpoint
+                == f"repos/example/backend/actions/runs?head_sha={FULL_SHA}&per_page=100&page=1"
+            ):
+                if tick == 2:
+                    return http_resp(
+                        cmd,
+                        "304 Not Modified",
+                        base_headers,
+                        "",
+                        rc=1,
+                        stderr="gh: HTTP 304",
+                    )
+                if tick == 1:
+                    return http_resp(
+                        cmd,
+                        "200 OK",
+                        {**base_headers, "ETag": 'W/"runs-etag-1"'},
+                        {
+                            "total_count": 1,
+                            "workflow_runs": [
+                                {"id": 500, "name": "CI", "status": "queued"}
+                            ],
+                        },
+                    )
+                return http_resp(
+                    cmd,
+                    "200 OK",
+                    {**base_headers, "ETag": 'W/"runs-etag-2"'},
+                    {
+                        "total_count": 1,
+                        "workflow_runs": [
+                            {
+                                "id": 500,
+                                "name": "CI",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ],
+                    },
+                )
+            if (
+                endpoint
+                == "repos/example/backend/actions/runs/500/jobs?per_page=100&page=1"
+            ):
+                return http_resp(
+                    cmd,
+                    "200 OK",
+                    {**base_headers, "ETag": 'W/"jobs-etag-1"'},
+                    {
+                        "total_count": 1,
+                        "jobs": [
+                            {
+                                "id": 501,
+                                "name": "Test",
+                                "status": "completed",
+                                "conclusion": "success",
+                                "steps": [],
+                            }
+                        ],
+                    },
+                )
+            if endpoint == f"repos/example/backend/commits/{FULL_SHA}/status":
+                if tick == 2:
+                    return http_resp(
+                        cmd,
+                        "304 Not Modified",
+                        base_headers,
+                        "",
+                        rc=1,
+                        stderr="gh: HTTP 304",
+                    )
+                return http_resp(
+                    cmd,
+                    "200 OK",
+                    {**base_headers, "ETag": 'W/"st-etag-1"'},
+                    _ok_status(),
+                )
+            raise AssertionError(f"Unexpected endpoint: {cmd}")
+
+        clock = FakeClock()
+        out = io.StringIO()
+        rc, events = ci_watch.watch_ci(
+            target,
+            ci_watch.WatchConfig(interval=10.0, settle_seconds=0, json_output=True),
+            runner=runner,
+            clock=clock,
+            sleep_fn=clock.sleep,
+            out=out,
+        )
+        self.assertEqual(rc, ci_watch.EXIT_ALL_PASSED)
+        self.assertEqual(events[-1]["event"], "all_passed")
+        self.assertIn('If-None-Match: "pr-etag-1"', seen_if_none_match)
+        self.assertIn('If-None-Match: W/"runs-etag-1"', seen_if_none_match)
+        # Poll 1 was queued (30s adaptive sleep), Poll 2 had all 304 (unchanged_streak=1 -> 45s).
+        self.assertEqual(clock.now, 75.0)
+
+    def test_rate_limit_waits_for_reset_and_recovers(self) -> None:
+        target = ci_watch.WatchTarget(repo="example/backend", kind="sha", sha=FULL_SHA)
+        wall = {"now": 1000.0}
+        calls = {"cr": 0}
+
+        def wall_clock() -> float:
+            return wall["now"]
+
+        class SyncClock(FakeClock):
+            def sleep(self, seconds: float) -> None:
+                super().sleep(seconds)
+                wall["now"] += seconds
+
+        def cr_handler() -> subprocess.CompletedProcess[str]:
+            calls["cr"] += 1
+            if calls["cr"] == 1:
+                return subprocess.CompletedProcess(
+                    ["gh", "api"],
+                    1,
+                    stdout=(
+                        "HTTP/2.0 403 Forbidden\r\n"
+                        "X-Ratelimit-Resource: core\r\n"
+                        "X-Ratelimit-Remaining: 0\r\n"
+                        "X-Ratelimit-Reset: 1050\r\n\r\n"
+                        '{"message":"API rate limit exceeded"}'
+                    ),
+                    stderr="gh: API rate limit exceeded (HTTP 403)",
+                )
+            if calls["cr"] == 2:
+                return subprocess.CompletedProcess(
+                    ["gh", "api"],
+                    1,
+                    stdout=(
+                        "HTTP/2.0 429 Too Many Requests\r\n"
+                        "Retry-After: 5\r\n\r\n"
+                        '{"message":"secondary rate limit"}'
+                    ),
+                    stderr="gh: HTTP 429",
+                )
+            return subprocess.CompletedProcess(
+                ["gh", "api"],
+                0,
+                stdout=json.dumps({"total_count": 0, "check_runs": []}),
+                stderr="",
+            )
+
+        runner = RouteRunner(
+            {
+                f"repos/example/backend/commits/{FULL_SHA}/check-runs?per_page=100&page=1": cr_handler,
+                f"repos/example/backend/actions/runs?head_sha={FULL_SHA}&per_page=100&page=1": {
+                    "total_count": 1,
+                    "workflow_runs": [
+                        {
+                            "id": 10,
+                            "name": "CI",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ],
+                },
+                "repos/example/backend/actions/runs/10/jobs?per_page=100&page=1": {
+                    "total_count": 1,
+                    "jobs": [
+                        {
+                            "id": 100,
+                            "name": "test",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "steps": [],
+                        }
+                    ],
+                },
+                f"repos/example/backend/commits/{FULL_SHA}/status": _ok_status(),
+            }
+        )
+
+        # In fail-fast --json mode, stdout must remain strictly one JSON line.
+        clock_ff = SyncClock()
+        out_ff = io.StringIO()
+        rc_ff, _ = ci_watch.watch_ci(
+            target,
+            ci_watch.WatchConfig(mode="fail-fast", settle_seconds=0, json_output=True),
+            runner=runner,
+            clock=clock_ff,
+            sleep_fn=clock_ff.sleep,
+            out=out_ff,
+            wall_clock=wall_clock,
+        )
+        self.assertEqual(rc_ff, ci_watch.EXIT_ALL_PASSED)
+        stdout_lines = out_ff.getvalue().strip().splitlines()
+        self.assertEqual(len(stdout_lines), 1)
+        self.assertEqual(json.loads(stdout_lines[0])["event"], "all_passed")
+        # Reset wait: (1050 - 1000 + 2.0) = 52.0s + Retry-After (5 + 1.0) = 58.0s
+        self.assertEqual(clock_ff.now, 58.0)
+
+        # In stream mode, rate_limit_wait event is emitted on stdout.
+        calls["cr"] = 0
+        wall["now"] = 1000.0
+        clock_st = SyncClock()
+        out_st = io.StringIO()
+        rc_st, _ = ci_watch.watch_ci(
+            target,
+            ci_watch.WatchConfig(mode="stream", settle_seconds=0, json_output=True),
+            runner=runner,
+            clock=clock_st,
+            sleep_fn=clock_st.sleep,
+            out=out_st,
+            wall_clock=wall_clock,
+        )
+        self.assertEqual(rc_st, ci_watch.EXIT_ALL_PASSED)
+        stream_events = [
+            json.loads(line)["event"] for line in out_st.getvalue().strip().splitlines()
+        ]
+        self.assertEqual(
+            stream_events,
+            ["watch_started", "rate_limit_wait", "rate_limit_wait", "all_passed"],
+        )
+
+    def test_rate_limit_reset_exceeding_timeout_exits_timeout(self) -> None:
+        target = ci_watch.WatchTarget(repo="example/backend", kind="sha", sha=FULL_SHA)
+        runner = RouteRunner(
+            {
+                f"repos/example/backend/commits/{FULL_SHA}/check-runs?per_page=100&page=1": subprocess.CompletedProcess(
+                    ["gh", "api"],
+                    1,
+                    stdout=(
+                        "HTTP/2.0 403 Forbidden\r\n"
+                        "X-Ratelimit-Resource: core\r\n"
+                        "X-Ratelimit-Remaining: 0\r\n"
+                        "X-Ratelimit-Reset: 6000\r\n\r\n"
+                        '{"message":"API rate limit exceeded"}'
+                    ),
+                    stderr="gh: API rate limit exceeded (HTTP 403)",
+                )
+            }
+        )
+        clock = FakeClock()
+        out = io.StringIO()
+        rc, events = ci_watch.watch_ci(
+            target,
+            ci_watch.WatchConfig(timeout=60.0, json_output=True),
+            runner=runner,
+            clock=clock,
+            sleep_fn=clock.sleep,
+            out=out,
+            wall_clock=lambda: 1000.0,
+        )
+        self.assertEqual(rc, ci_watch.EXIT_TIMEOUT)
+        self.assertEqual(events[-1]["event"], "timeout")
+        self.assertEqual(events[-1]["reason"], "rate_limit_reset_exceeds_timeout")
+        self.assertEqual(events[-1]["rate_limit_resource"], "core")
+        self.assertEqual(events[-1]["rate_limit_reset_epoch"], 6000.0)
+        self.assertEqual(clock.now, 0.0)
+
+    def test_adaptive_interval_queued_vs_in_progress_and_quota_floors(self) -> None:
+        cfg = ci_watch.WatchConfig(
+            interval=10.0, max_interval=60.0, adaptive_interval=True
+        )
+        # Queued scales 30 -> 45 -> 60 (capped at max_interval)
+        self.assertEqual(
+            ci_watch.compute_next_interval(
+                cfg, all_queued=True, unchanged_streak=0, remaining_quota=4000
+            ),
+            30.0,
+        )
+        self.assertEqual(
+            ci_watch.compute_next_interval(
+                cfg, all_queued=True, unchanged_streak=1, remaining_quota=4000
+            ),
+            45.0,
+        )
+        self.assertEqual(
+            ci_watch.compute_next_interval(
+                cfg, all_queued=True, unchanged_streak=2, remaining_quota=4000
+            ),
+            60.0,
+        )
+        # In-progress stays snappy for first 2 unchanged ticks, then ramps to 30s cap
+        self.assertEqual(
+            ci_watch.compute_next_interval(
+                cfg, all_queued=False, unchanged_streak=0, remaining_quota=4000
+            ),
+            10.0,
+        )
+        self.assertEqual(
+            ci_watch.compute_next_interval(
+                cfg, all_queued=False, unchanged_streak=2, remaining_quota=4000
+            ),
+            10.0,
+        )
+        self.assertEqual(
+            ci_watch.compute_next_interval(
+                cfg, all_queued=False, unchanged_streak=3, remaining_quota=4000
+            ),
+            15.0,
+        )
+        self.assertEqual(
+            ci_watch.compute_next_interval(
+                cfg, all_queued=False, unchanged_streak=10, remaining_quota=4000
+            ),
+            30.0,
+        )
+        # Startup wait does not slow down
+        self.assertEqual(
+            ci_watch.compute_next_interval(
+                cfg,
+                all_queued=True,
+                unchanged_streak=5,
+                remaining_quota=4000,
+                is_startup_wait=True,
+            ),
+            10.0,
+        )
+        # Quota floors always enforce minimum spacing even when adaptive_interval=False
+        cfg_no_adapt = ci_watch.WatchConfig(interval=10.0, adaptive_interval=False)
+        self.assertEqual(
+            ci_watch.compute_next_interval(
+                cfg_no_adapt, all_queued=False, unchanged_streak=0, remaining_quota=900
+            ),
+            30.0,
+        )
+        self.assertEqual(
+            ci_watch.compute_next_interval(
+                cfg_no_adapt, all_queued=False, unchanged_streak=0, remaining_quota=250
+            ),
+            60.0,
+        )
+        self.assertEqual(
+            ci_watch.compute_next_interval(
+                cfg_no_adapt, all_queued=False, unchanged_streak=0, remaining_quota=50
+            ),
+            120.0,
+        )
+
+    def test_annotation_cache_skips_unchanged_count_and_refetches_on_increase(
+        self,
+    ) -> None:
+        target = ci_watch.WatchTarget(repo="example/backend", kind="sha", sha=FULL_SHA)
+        ann_count_state = {"count": 2}
+
+        def check_runs_handler() -> dict[str, Any]:
+            return {
+                "total_count": 1,
+                "check_runs": [
+                    {
+                        "id": 701,
+                        "name": "Lint",
+                        "status": "in_progress",
+                        "app": {"slug": "github-actions"},
+                        "output": {"annotations_count": ann_count_state["count"]},
+                    }
+                ],
+            }
+
+        def anns_handler() -> list[dict[str, Any]]:
+            if ann_count_state["count"] == 2:
+                return [
+                    {
+                        "annotation_level": "warning",
+                        "path": "a.py",
+                        "start_line": 1,
+                        "message": "warn",
+                    }
+                ]
+            return [
+                {
+                    "annotation_level": "failure",
+                    "path": "a.py",
+                    "start_line": 5,
+                    "message": "boom",
+                }
+            ]
+
+        runner = RouteRunner(
+            {
+                f"repos/example/backend/commits/{FULL_SHA}/check-runs?per_page=100&page=1": check_runs_handler,
+                f"repos/example/backend/actions/runs?head_sha={FULL_SHA}&per_page=100&page=1": {
+                    "total_count": 1,
+                    "workflow_runs": [
+                        {"id": 70, "name": "CI", "status": "in_progress"}
+                    ],
+                },
+                "repos/example/backend/actions/runs/70/jobs?per_page=100&page=1": {
+                    "total_count": 1,
+                    "jobs": [
+                        {
+                            "id": 701,
+                            "name": "Lint",
+                            "status": "in_progress",
+                            "steps": [],
+                        }
+                    ],
+                },
+                "repos/example/backend/check-runs/701/annotations?per_page=50": anns_handler,
+                f"repos/example/backend/commits/{FULL_SHA}/status": _ok_status(),
+            }
+        )
+        session = ci_watch.ApiSession()
+        cfg = ci_watch.WatchConfig()
+
+        # Tick 1 & 2 with annotations_count=2 -> annotations endpoint hit ONLY once
+        a1, _, _ = ci_watch.collect_snapshot(
+            target, cfg, set(), {}, runner=runner, session=session
+        )
+        a2, _, _ = ci_watch.collect_snapshot(
+            target, cfg, set(), {}, runner=runner, session=session
+        )
+        self.assertEqual(a1, [])
+        self.assertEqual(a2, [])
+        ann_calls = [c for c in runner.calls if "annotations" in c[-1]]
+        self.assertEqual(len(ann_calls), 1)
+
+        # Tick 3 with annotations_count=3 -> cache invalidated, re-fetches and alerts
+        ann_count_state["count"] = 3
+        a3, _, _ = ci_watch.collect_snapshot(
+            target, cfg, set(), {}, runner=runner, session=session
+        )
+        self.assertEqual(len(a3), 1)
+        self.assertEqual(a3[0].kind, "annotation_failure")
+        ann_calls_after = [c for c in runner.calls if "annotations" in c[-1]]
+        self.assertEqual(len(ann_calls_after), 2)
+
+    def test_multi_pr_graphql_skips_rest_while_queued_and_detects_superseded(
+        self,
+    ) -> None:
+        targets = [
+            ci_watch.WatchTarget(
+                repo="example/backend", kind="pr", sha=FULL_SHA, pr_number=10
+            ),
+            ci_watch.WatchTarget(
+                repo="example/web", kind="pr", sha=FULL_SHA, pr_number=20
+            ),
+        ]
+        gql_tick = {"n": 0}
+
+        def gql_handler() -> dict[str, Any]:
+            gql_tick["n"] += 1
+            sha_20 = FULL_SHA if gql_tick["n"] <= 2 else NEW_SHA
+            return {
+                "data": {
+                    "t0": {
+                        "pullRequest": {
+                            "number": 10,
+                            "headRefOid": FULL_SHA,
+                            "url": "https://github.com/example/backend/pull/10",
+                            "state": "OPEN",
+                            "commits": {
+                                "nodes": [
+                                    {
+                                        "commit": {
+                                            "statusCheckRollup": {
+                                                "state": "PENDING",
+                                                "contexts": {
+                                                    "totalCount": 1,
+                                                    "nodes": [
+                                                        {
+                                                            "__typename": "CheckRun",
+                                                            "databaseId": 1001,
+                                                            "name": "CI / test",
+                                                            "status": "QUEUED",
+                                                            "conclusion": None,
+                                                        }
+                                                    ],
+                                                },
+                                            }
+                                        }
+                                    }
+                                ]
+                            },
+                        }
+                    },
+                    "t1": {
+                        "pullRequest": {
+                            "number": 20,
+                            "headRefOid": sha_20,
+                            "url": "https://github.com/example/web/pull/20",
+                            "state": "OPEN",
+                            "commits": {
+                                "nodes": [
+                                    {
+                                        "commit": {
+                                            "statusCheckRollup": {
+                                                "state": "PENDING",
+                                                "contexts": {
+                                                    "totalCount": 1,
+                                                    "nodes": [
+                                                        {
+                                                            "__typename": "CheckRun",
+                                                            "databaseId": 2001,
+                                                            "name": "CI / build",
+                                                            "status": "QUEUED",
+                                                            "conclusion": None,
+                                                        }
+                                                    ],
+                                                },
+                                            }
+                                        }
+                                    }
+                                ]
+                            },
+                        }
+                    },
+                    "rateLimit": {
+                        "remaining": 4999,
+                        "resetAt": "2026-12-11T06:00:00Z",
+                        "cost": 1,
+                    },
+                }
+            }
+
+        def runner(
+            cmd: list[str],
+            *,
+            check: bool = False,
+            capture_output: bool = True,
+            text: bool = True,
+        ) -> subprocess.CompletedProcess[str]:
+            if (
+                len(cmd) >= 3
+                and cmd[0] == "gh"
+                and cmd[1] == "api"
+                and cmd[3] == "graphql"
+            ):
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps(gql_handler()), stderr=""
+                )
+            endpoint = cmd[-1]
+            # First tick triggers REST snapshot because rollup changed from None -> QUEUED
+            if "example/backend" in endpoint:
+                if endpoint.endswith("check-runs?per_page=100&page=1"):
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({"total_count": 0, "check_runs": []}),
+                        stderr="",
+                    )
+                if "actions/runs?head_sha=" in endpoint:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "total_count": 1,
+                                "workflow_runs": [
+                                    {"id": 100, "name": "CI", "status": "queued"}
+                                ],
+                            }
+                        ),
+                        stderr="",
+                    )
+                if endpoint.endswith("/status"):
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps(_ok_status()), stderr=""
+                    )
+            if "example/web" in endpoint:
+                if endpoint.endswith("check-runs?per_page=100&page=1"):
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({"total_count": 0, "check_runs": []}),
+                        stderr="",
+                    )
+                if "actions/runs?head_sha=" in endpoint:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "total_count": 1,
+                                "workflow_runs": [
+                                    {"id": 200, "name": "CI", "status": "queued"}
+                                ],
+                            }
+                        ),
+                        stderr="",
+                    )
+                if endpoint.endswith("/status"):
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps(_ok_status()), stderr=""
+                    )
+            raise AssertionError(f"Unexpected call: {cmd}")
+
+        calls_log: list[list[str]] = []
+
+        def tracked_runner(
+            cmd: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            calls_log.append(list(cmd))
+            return runner(cmd, **kwargs)
+
+        clock = FakeClock()
+        out = io.StringIO()
+        rc, events = ci_watch.watch_multi_ci(
+            targets,
+            ci_watch.WatchConfig(interval=10.0, settle_seconds=0, json_output=True),
+            runner=tracked_runner,
+            clock=clock,
+            sleep_fn=clock.sleep,
+            out=out,
+        )
+        self.assertEqual(rc, ci_watch.EXIT_SUPERSEDED)
+        self.assertEqual(events[-1]["event"], "superseded")
+        self.assertEqual(events[-1]["pr_number"], 20)
+        self.assertEqual(events[-1]["new_sha"], NEW_SHA)
+        # Tick 1 did initial REST snapshot (6 REST calls), Tick 2 had unchanged QUEUED rollup -> 0 REST calls!
+        rest_calls = [c for c in calls_log if "graphql" not in c]
+        self.assertEqual(len(rest_calls), 6)
+
+    def test_multi_pr_early_failure_v2_state_resume_and_all_passed(self) -> None:
+        targets = [
+            ci_watch.WatchTarget(
+                repo="example/backend", kind="pr", sha=FULL_SHA, pr_number=10
+            ),
+            ci_watch.WatchTarget(
+                repo="example/web", kind="pr", sha=FULL_SHA, pr_number=20
+            ),
+        ]
+        phase = {"step": 1}
+
+        def gql_payload() -> dict[str, Any]:
+            if phase["step"] == 1:
+                c10_status, c10_conc = "IN_PROGRESS", None
+                c20_status, c20_conc = "QUEUED", None
+            else:
+                c10_status, c10_conc = "COMPLETED", "FAILURE"
+                c20_status, c20_conc = "COMPLETED", "SUCCESS"
+            return {
+                "data": {
+                    "t0": {
+                        "pullRequest": {
+                            "number": 10,
+                            "headRefOid": FULL_SHA,
+                            "url": "https://github.com/example/backend/pull/10",
+                            "state": "OPEN",
+                            "commits": {
+                                "nodes": [
+                                    {
+                                        "commit": {
+                                            "statusCheckRollup": {
+                                                "state": "PENDING"
+                                                if phase["step"] == 1
+                                                else "FAILURE",
+                                                "contexts": {
+                                                    "totalCount": 1,
+                                                    "nodes": [
+                                                        {
+                                                            "__typename": "CheckRun",
+                                                            "databaseId": 101,
+                                                            "name": "Lint",
+                                                            "status": c10_status,
+                                                            "conclusion": c10_conc,
+                                                        }
+                                                    ],
+                                                },
+                                            }
+                                        }
+                                    }
+                                ]
+                            },
+                        }
+                    },
+                    "t1": {
+                        "pullRequest": {
+                            "number": 20,
+                            "headRefOid": FULL_SHA,
+                            "url": "https://github.com/example/web/pull/20",
+                            "state": "OPEN",
+                            "commits": {
+                                "nodes": [
+                                    {
+                                        "commit": {
+                                            "statusCheckRollup": {
+                                                "state": "PENDING"
+                                                if phase["step"] == 1
+                                                else "SUCCESS",
+                                                "contexts": {
+                                                    "totalCount": 1,
+                                                    "nodes": [
+                                                        {
+                                                            "__typename": "CheckRun",
+                                                            "databaseId": 201,
+                                                            "name": "Build",
+                                                            "status": c20_status,
+                                                            "conclusion": c20_conc,
+                                                        }
+                                                    ],
+                                                },
+                                            }
+                                        }
+                                    }
+                                ]
+                            },
+                        }
+                    },
+                    "rateLimit": {
+                        "remaining": 4950,
+                        "resetAt": "2026-12-11T06:00:00Z",
+                        "cost": 1,
+                    },
+                }
+            }
+
+        def runner(
+            cmd: list[str],
+            *,
+            check: bool = False,
+            capture_output: bool = True,
+            text: bool = True,
+        ) -> subprocess.CompletedProcess[str]:
+            if (
+                len(cmd) >= 3
+                and cmd[0] == "gh"
+                and cmd[1] == "api"
+                and cmd[3] == "graphql"
+            ):
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps(gql_payload()), stderr=""
+                )
+            endpoint = cmd[-1]
+            if "example/backend" in endpoint:
+                if endpoint.endswith("check-runs?per_page=100&page=1"):
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({"total_count": 0, "check_runs": []}),
+                        stderr="",
+                    )
+                if "actions/runs?head_sha=" in endpoint:
+                    status = "in_progress" if phase["step"] == 1 else "completed"
+                    conc = None if phase["step"] == 1 else "failure"
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "total_count": 1,
+                                "workflow_runs": [
+                                    {
+                                        "id": 100,
+                                        "name": "CI",
+                                        "status": status,
+                                        "conclusion": conc,
+                                    }
+                                ],
+                            }
+                        ),
+                        stderr="",
+                    )
+                if (
+                    endpoint
+                    == "repos/example/backend/actions/runs/100/jobs?per_page=100&page=1"
+                ):
+                    if phase["step"] == 1:
+                        jobs = [
+                            {
+                                "id": 101,
+                                "name": "Lint",
+                                "status": "in_progress",
+                                "steps": [
+                                    {
+                                        "number": 1,
+                                        "name": "ruff",
+                                        "status": "completed",
+                                        "conclusion": "failure",
+                                    }
+                                ],
+                            }
+                        ]
+                    else:
+                        jobs = [
+                            {
+                                "id": 101,
+                                "name": "Lint",
+                                "status": "completed",
+                                "conclusion": "failure",
+                                "steps": [],
+                            }
+                        ]
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({"total_count": 1, "jobs": jobs}),
+                        stderr="",
+                    )
+                if endpoint.endswith("/status"):
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps(_ok_status()), stderr=""
+                    )
+            if "example/web" in endpoint:
+                if endpoint.endswith("check-runs?per_page=100&page=1"):
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({"total_count": 0, "check_runs": []}),
+                        stderr="",
+                    )
+                if "actions/runs?head_sha=" in endpoint:
+                    if phase["step"] == 1:
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps(
+                                {
+                                    "total_count": 1,
+                                    "workflow_runs": [
+                                        {"id": 200, "name": "CI", "status": "queued"}
+                                    ],
+                                }
+                            ),
+                            stderr="",
+                        )
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "total_count": 1,
+                                "workflow_runs": [
+                                    {
+                                        "id": 200,
+                                        "name": "CI",
+                                        "status": "completed",
+                                        "conclusion": "success",
+                                    }
+                                ],
+                            }
+                        ),
+                        stderr="",
+                    )
+                if (
+                    endpoint
+                    == "repos/example/web/actions/runs/200/jobs?per_page=100&page=1"
+                ):
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "total_count": 1,
+                                "jobs": [
+                                    {
+                                        "id": 201,
+                                        "name": "Build",
+                                        "status": "completed",
+                                        "conclusion": "success",
+                                        "steps": [],
+                                    }
+                                ],
+                            }
+                        ),
+                        stderr="",
+                    )
+                if endpoint.endswith("/status"):
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps(_ok_status()), stderr=""
+                    )
+            raise AssertionError(f"Unexpected call: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "multi.json"
+            cfg = ci_watch.WatchConfig(
+                state_file=state_path, settle_seconds=0, json_output=True
+            )
+            clock1 = FakeClock()
+            rc1, ev1 = ci_watch.watch_multi_ci(
+                targets,
+                cfg,
+                runner=runner,
+                clock=clock1,
+                sleep_fn=clock1.sleep,
+                out=io.StringIO(),
+            )
+            self.assertEqual(rc1, ci_watch.EXIT_FAILURE)
+            self.assertEqual(ev1[0]["event"], "early_failure")
+            self.assertEqual(ev1[0]["pr_number"], 10)
+            self.assertIn(
+                "--target example/backend#10 --target example/web#20",
+                ev1[0]["resume_command"],
+            )
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["version"], 2)
+            self.assertIn("job:101", saved["targets"]["example/backend#10"]["seen"])
+
+            # Resume with step 2: job:101 is already seen -> emits completed_with_failures
+            phase["step"] = 2
+            clock2 = FakeClock()
+            rc2, ev2 = ci_watch.watch_multi_ci(
+                targets,
+                cfg,
+                runner=runner,
+                clock=clock2,
+                sleep_fn=clock2.sleep,
+                out=io.StringIO(),
+            )
+            self.assertEqual(rc2, ci_watch.EXIT_FAILURE)
+            self.assertEqual(ev2[0]["event"], "completed_with_failures")
+
+    def test_multi_pr_all_passed_preserves_counts_across_settle_and_stream_mixed(
+        self,
+    ) -> None:
+        targets = [
+            ci_watch.WatchTarget(
+                repo="example/backend", kind="pr", sha=FULL_SHA, pr_number=10
+            ),
+            ci_watch.WatchTarget(
+                repo="example/web", kind="pr", sha=FULL_SHA, pr_number=20
+            ),
+        ]
+        stream_tick = {"n": 0}
+
+        def build_gql(sha20: str) -> dict[str, Any]:
+            return {
+                "data": {
+                    "t0": {
+                        "pullRequest": {
+                            "number": 10,
+                            "headRefOid": FULL_SHA,
+                            "url": "https://github.com/example/backend/pull/10",
+                            "state": "OPEN",
+                            "commits": {
+                                "nodes": [
+                                    {
+                                        "commit": {
+                                            "statusCheckRollup": {
+                                                "state": "SUCCESS",
+                                                "contexts": {
+                                                    "totalCount": 1,
+                                                    "nodes": [
+                                                        {
+                                                            "__typename": "CheckRun",
+                                                            "databaseId": 101,
+                                                            "name": "Lint",
+                                                            "status": "COMPLETED",
+                                                            "conclusion": "SUCCESS",
+                                                        }
+                                                    ],
+                                                },
+                                            }
+                                        }
+                                    }
+                                ]
+                            },
+                        }
+                    },
+                    "t1": {
+                        "pullRequest": {
+                            "number": 20,
+                            "headRefOid": sha20,
+                            "url": "https://github.com/example/web/pull/20",
+                            "state": "OPEN",
+                            "commits": {
+                                "nodes": [
+                                    {
+                                        "commit": {
+                                            "statusCheckRollup": {
+                                                "state": "SUCCESS",
+                                                "contexts": {
+                                                    "totalCount": 1,
+                                                    "nodes": [
+                                                        {
+                                                            "__typename": "CheckRun",
+                                                            "databaseId": 201,
+                                                            "name": "Build",
+                                                            "status": "COMPLETED",
+                                                            "conclusion": "SUCCESS",
+                                                        }
+                                                    ],
+                                                },
+                                            }
+                                        }
+                                    }
+                                ]
+                            },
+                        }
+                    },
+                    "rateLimit": {
+                        "remaining": 4950,
+                        "resetAt": "2026-12-11T06:00:00Z",
+                        "cost": 1,
+                    },
+                }
+            }
+
+        def runner_all_pass(
+            cmd: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            if (
+                len(cmd) >= 3
+                and cmd[0] == "gh"
+                and cmd[1] == "api"
+                and cmd[3] == "graphql"
+            ):
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps(build_gql(FULL_SHA)), stderr=""
+                )
+            endpoint = cmd[-1]
+            if endpoint.endswith("check-runs?per_page=100&page=1") or endpoint.endswith(
+                "/status"
+            ):
+                payload = (
+                    {"total_count": 0, "check_runs": []}
+                    if "check-runs" in endpoint
+                    else _ok_status()
+                )
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps(payload), stderr=""
+                )
+            if "actions/runs?head_sha=" in endpoint:
+                run_id = 100 if "example/backend" in endpoint else 200
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "total_count": 1,
+                            "workflow_runs": [
+                                {
+                                    "id": run_id,
+                                    "name": "CI",
+                                    "status": "completed",
+                                    "conclusion": "success",
+                                }
+                            ],
+                        }
+                    ),
+                    stderr="",
+                )
+            if "runs/100/jobs" in endpoint:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "total_count": 1,
+                            "jobs": [
+                                {
+                                    "id": 101,
+                                    "name": "Lint",
+                                    "status": "completed",
+                                    "conclusion": "success",
+                                    "steps": [],
+                                }
+                            ],
+                        }
+                    ),
+                    stderr="",
+                )
+            if "runs/200/jobs" in endpoint:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "total_count": 1,
+                            "jobs": [
+                                {
+                                    "id": 201,
+                                    "name": "Build",
+                                    "status": "completed",
+                                    "conclusion": "success",
+                                    "steps": [],
+                                }
+                            ],
+                        }
+                    ),
+                    stderr="",
+                )
+            raise AssertionError(f"Unexpected call: {cmd}")
+
+        clock = FakeClock()
+        rc, events = ci_watch.watch_multi_ci(
+            targets,
+            ci_watch.WatchConfig(
+                startup_grace=45.0, settle_seconds=5.0, json_output=True
+            ),
+            runner=runner_all_pass,
+            clock=clock,
+            sleep_fn=clock.sleep,
+            out=io.StringIO(),
+        )
+        self.assertEqual(rc, ci_watch.EXIT_ALL_PASSED)
+        self.assertEqual(events[-1]["event"], "all_passed")
+        self.assertEqual(events[-1]["summary"]["total"], 2)
+        self.assertEqual(events[-1]["summary"]["passed"], 2)
+
+        def runner_stream_mixed(
+            cmd: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            if (
+                len(cmd) >= 3
+                and cmd[0] == "gh"
+                and cmd[1] == "api"
+                and cmd[3] == "graphql"
+            ):
+                stream_tick["n"] += 1
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps(build_gql(NEW_SHA)), stderr=""
+                )
+            return runner_all_pass(cmd, **kwargs)
+
+        clock_s = FakeClock()
+        out_s = io.StringIO()
+        rc_s, _ = ci_watch.watch_multi_ci(
+            targets,
+            ci_watch.WatchConfig(mode="stream", settle_seconds=0, json_output=True),
+            runner=runner_stream_mixed,
+            clock=clock_s,
+            sleep_fn=clock_s.sleep,
+            out=out_s,
+        )
+        self.assertEqual(rc_s, ci_watch.EXIT_SUPERSEDED)
+        stream_events = [
+            json.loads(line)["event"] for line in out_s.getvalue().strip().splitlines()
+        ]
+        self.assertEqual(
+            stream_events,
+            ["watch_started", "superseded", "all_passed", "multi_complete"],
+        )
+
+    def test_cli_parser_defaults_and_target_validation(self) -> None:
+        parser = ci_watch.build_parser()
+        default_cfg = ci_watch._validate_args(parser.parse_args(["--pr", "12"]))
+        self.assertEqual(default_cfg.timeout, 3600.0)
+        self.assertEqual(default_cfg.max_interval, 60.0)
+        self.assertTrue(default_cfg.adaptive_interval)
+
+        no_adapt_cfg = ci_watch._validate_args(
+            parser.parse_args(
+                [
+                    "--target",
+                    "example/repo#1",
+                    "--target",
+                    "example/backend#2",
+                    "--no-adaptive-interval",
+                    "--max-interval",
+                    "90",
+                ]
+            )
+        )
+        self.assertFalse(no_adapt_cfg.adaptive_interval)
+        self.assertEqual(no_adapt_cfg.max_interval, 90.0)
+
+        specs = ci_watch._extract_pr_specs(
+            parser.parse_args(
+                [
+                    "--target",
+                    "example/repo#1",
+                    "--target",
+                    "example/backend#2",
+                    "--target",
+                    "example/repo#1",
+                ]
+            )
+        )
+        self.assertEqual(specs, [("example/repo", 1), ("example/backend", 2)])
+
+        pr_specs = ci_watch._extract_pr_specs(
+            parser.parse_args(
+                ["--repo", "example/backend", "--pr", "10", "--pr", "20", "--pr", "10"]
+            )
+        )
+        self.assertEqual(pr_specs, [("example/backend", 10), ("example/backend", 20)])
+
+        for bad_argv in (
+            ["--target", "bad-target"],
+            ["--target", "example/backend#0"],
+            ["--target", "example/backend#1", "--pr", "2"],
+            ["--target", "example/backend#1", "--run", "99"],
+            ["--pr", "1", "--branch", "main"],
+        ):
+            with self.assertRaises(ci_watch.CiWatchError):
+                ci_watch._validate_args(parser.parse_args(bad_argv))
 
 
 if __name__ == "__main__":

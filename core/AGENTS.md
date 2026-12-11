@@ -33,7 +33,7 @@ Personal CLI runtime, tooling, and delegation standards shared across **Antigrav
 ## Session Performance & Friction
 
 - Run scoped checks while iterating and the full build/suite once after the final edit; batch independent reads and edits.
-- Never poll background tasks; use `NotificationTimeoutSeconds` or `ci-watch --repo <owner/repo> --pr <pr> --state-file /tmp/ci-watch-<slug>.json --json` instead of blind `gh run watch`.
+- Never poll background tasks; use `NotificationTimeoutSeconds` or `ci-watch --repo <owner/repo> --pr <pr> --state-file /tmp/ci-watch-<slug>.json --json` (or `--target <owner/repo>#<pr1> --target <owner/repo>#<pr2>` for multi-PR) instead of blind `gh run watch`.
 - Keep one repository or vertical slice per session (or `/compact` between slices).
 - In unattended, container, or swarm runs, log harness/env/credential/hook problems via `report-friction --category <cat> --summary "<msg>"` (`~/.agents/logs/harness-friction.jsonl`).
 - Verify frontend/Tailwind changes with visual diffs/screenshots, DOM tests, and accessibility checks.

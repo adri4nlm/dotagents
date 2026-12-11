@@ -23,6 +23,7 @@ import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -86,10 +87,48 @@ _NON_TRANSIENT_HTTP_MARKERS: tuple[str, ...] = (
     "unprocessable",
     "could not resolve",
 )
+_HTTP_STATUS_RE = re.compile(r"^HTTP/\S+\s+(\d{3})\b")
+_OWNER_REPO_PART_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_TARGET_SPEC_RE = re.compile(r"^(?:([^/#\s]+/[^/#\s]+))?#(\d+)$")
+_RATE_LIMIT_MARKERS: tuple[str, ...] = (
+    "rate limit",
+    "secondary rate limit",
+    "abuse",
+    "api rate limit exceeded",
+)
+_QUEUED_STATUSES = frozenset({"queued", "waiting", "requested", "pending"})
 
 
 class CiWatchError(RuntimeError):
     """Raised on configuration, target resolution, or non-transient API errors."""
+
+
+class RateLimitTimeoutError(CiWatchError):
+    """Raised when waiting for GitHub API rate-limit reset would exceed watch timeout."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        wait_seconds: float,
+        reset_epoch: float | None,
+        resource: str,
+    ) -> None:
+        super().__init__(message)
+        self.wait_seconds = wait_seconds
+        self.reset_epoch = reset_epoch
+        self.resource = resource
+
+
+@dataclass(frozen=True)
+class RateLimitInfo:
+    """Rate-limit metadata parsed from GitHub HTTP response headers."""
+
+    resource: str = "core"
+    limit: int | None = None
+    remaining: int | None = None
+    reset_epoch: float | None = None
+    retry_after: float | None = None
 
 
 @dataclass(frozen=True)
@@ -111,7 +150,9 @@ class WatchConfig:
 
     mode: str = "fail-fast"
     interval: float = 10.0
-    timeout: float = 1800.0
+    max_interval: float = 60.0
+    adaptive_interval: bool = True
+    timeout: float = 3600.0
     startup_grace: float = 45.0
     settle_seconds: float = 5.0
     expected_checks: int = 0
@@ -122,6 +163,140 @@ class WatchConfig:
     ignore_cancelled: bool = False
     log_tail: int = 60
     json_output: bool = False
+
+
+@dataclass
+class ApiSession:
+    """Mutable per-watch HTTP cache, annotation cache, and rate-limit tracker."""
+
+    etags: dict[str, str] = field(default_factory=dict)
+    payloads: dict[str, Any] = field(default_factory=dict)
+    annotations_cache: dict[tuple[str, int, bool], tuple[int, list[dict[str, Any]]]] = (
+        field(default_factory=dict)
+    )
+    rate_limits: dict[str, RateLimitInfo] = field(default_factory=dict)
+    tick_modified: bool = False
+    wall_clock: Callable[[], float] = time.time
+    mono_clock: Callable[[], float] = time.monotonic
+    sleep_fn: Callable[[float], Any] = time.sleep
+    deadline_mono: float | None = None
+    on_rate_limit_wait: Callable[[dict[str, Any]], None] | None = None
+
+    def min_remaining_quota(self, resource: str | None = None) -> int | None:
+        """Return lowest known remaining quota across tracked resources (or ``resource``)."""
+        if resource is not None:
+            info = self.rate_limits.get(resource)
+            return info.remaining if info is not None else None
+        values = [
+            info.remaining
+            for info in self.rate_limits.values()
+            if info.remaining is not None
+        ]
+        return min(values) if values else None
+
+    def update_rate_limit_from_headers(
+        self, headers: dict[str, str], default_resource: str = "core"
+    ) -> RateLimitInfo | None:
+        """Parse ``X-RateLimit-*`` and ``Retry-After`` headers into :attr:`rate_limits`."""
+        if not headers:
+            return None
+        has_rl = any(
+            k.startswith("x-ratelimit-") or k == "retry-after" for k in headers
+        )
+        if not has_rl:
+            return None
+        resource = (
+            headers.get("x-ratelimit-resource") or default_resource
+        ).strip().lower() or default_resource
+        prev = self.rate_limits.get(resource)
+        limit = _parse_optional_int(headers.get("x-ratelimit-limit"))
+        remaining = _parse_optional_int(headers.get("x-ratelimit-remaining"))
+        reset_epoch = _parse_optional_float(headers.get("x-ratelimit-reset"))
+        retry_after = _parse_optional_float(headers.get("retry-after"))
+        info = RateLimitInfo(
+            resource=resource,
+            limit=limit if limit is not None else (prev.limit if prev else None),
+            remaining=remaining,
+            reset_epoch=(
+                reset_epoch
+                if reset_epoch is not None
+                else (prev.reset_epoch if prev else None)
+            ),
+            retry_after=retry_after,
+        )
+        self.rate_limits[resource] = info
+        return info
+
+
+def _parse_optional_int(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return None
+
+
+def _parse_optional_float(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return None
+
+
+def _parse_iso_epoch(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
+def parse_http_response(raw: str) -> tuple[int | None, dict[str, str], str]:
+    """Parse ``gh api -i`` output into ``(status_code, lower_headers, body)``.
+
+    If ``raw`` does not begin with an ``HTTP/`` status line (for example raw JSON
+    from unit-test mocks), return ``(None, {}, raw)``.
+    """
+    if not raw or not raw.startswith("HTTP/"):
+        return None, {}, raw
+
+    remaining = raw
+    status_code: int | None = None
+    headers: dict[str, str] = {}
+
+    while remaining.startswith("HTTP/"):
+        sep_idx = remaining.find("\r\n\r\n")
+        sep_len = 4
+        if sep_idx == -1:
+            sep_idx = remaining.find("\n\n")
+            sep_len = 2
+        if sep_idx == -1:
+            header_block = remaining
+            remaining = ""
+        else:
+            header_block = remaining[:sep_idx]
+            remaining = remaining[sep_idx + sep_len :]
+
+        lines = header_block.splitlines()
+        if not lines:
+            break
+        match = _HTTP_STATUS_RE.match(lines[0].strip())
+        if match:
+            status_code = int(match.group(1))
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                key, val = line.split(":", 1)
+                headers[key.strip().lower()] = val.strip()
+
+    return status_code, headers, remaining
 
 
 @dataclass
@@ -218,17 +393,311 @@ def _run_gh_text(
     return res.stdout
 
 
+def _compute_rate_limit_wait(
+    rl_info: RateLimitInfo | None,
+    rl_attempt: int,
+    *,
+    wall_clock: Callable[[], float],
+    use_jitter: bool,
+) -> tuple[float, float | None, str]:
+    """Return ``(wait_seconds, reset_epoch, resource)`` for a rate-limited response."""
+    resource = rl_info.resource if rl_info is not None else "core"
+    reset_epoch = rl_info.reset_epoch if rl_info is not None else None
+    retry_after = rl_info.retry_after if rl_info is not None else None
+    if retry_after is not None and retry_after > 0:
+        wait = retry_after + 1.0
+    elif reset_epoch is not None:
+        wait = max(1.0, reset_epoch - wall_clock() + 2.0)
+    else:
+        wait = min(120.0, 15.0 * (2**rl_attempt))
+    if use_jitter:
+        wait += random.uniform(0.0, 2.0)
+    return wait, reset_epoch, resource
+
+
+def _is_rate_limit_response(
+    status_code: int | None,
+    headers: dict[str, str],
+    stderr: str,
+    stdout: str,
+) -> bool:
+    """Return True when HTTP status, headers, or error output indicates a rate limit."""
+    combined = f"{stderr or ''}\n{stdout or ''}".lower()
+    if status_code == 429:
+        return True
+    if status_code == 403:
+        if headers.get("x-ratelimit-remaining") == "0" or "retry-after" in headers:
+            return True
+        return any(marker in combined for marker in _RATE_LIMIT_MARKERS)
+    if status_code is None:
+        if re.search(r"\b429\b", combined):
+            return True
+        if re.search(r"\b403\b", combined) and any(
+            marker in combined for marker in _RATE_LIMIT_MARKERS
+        ):
+            return True
+        if "api rate limit exceeded" in combined or "secondary rate limit" in combined:
+            return True
+    return False
+
+
+def _run_gh_api_with_rate_limit(
+    args: Sequence[str],
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    session: ApiSession | None = None,
+    default_resource: str = "core",
+    max_transient_attempts: int = 4,
+    max_rate_limit_waits: int = 5,
+    base_delay: float = 1.5,
+    max_delay: float = 20.0,
+) -> tuple[subprocess.CompletedProcess[str], int | None, dict[str, str], str]:
+    """Run ``gh <args>`` with ETag/header parsing, rate-limit reset waits, and transient retry."""
+    exec_runner = runner if runner is not None else subprocess.run
+    sleeper = session.sleep_fn if session is not None else time.sleep
+    wall_clock = session.wall_clock if session is not None else time.time
+    mono_clock = session.mono_clock if session is not None else time.monotonic
+    deadline_mono = session.deadline_mono if session is not None else None
+    use_jitter = sleeper is time.sleep
+    cmd = ["gh", *args]
+
+    transient_attempts = 0
+    rl_waits = 0
+
+    while True:
+        result = exec_runner(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        status_code, headers, body = parse_http_response(result.stdout or "")
+        rl_info = (
+            session.update_rate_limit_from_headers(
+                headers, default_resource=default_resource
+            )
+            if session is not None
+            else None
+        )
+        if rl_info is None and headers:
+            temp_session = ApiSession()
+            rl_info = temp_session.update_rate_limit_from_headers(
+                headers, default_resource=default_resource
+            )
+
+        if status_code == 304 or (
+            result.returncode != 0 and "http 304" in (result.stderr or "").lower()
+        ):
+            return result, 304, headers, body
+
+        if result.returncode == 0 and (status_code is None or status_code < 400):
+            return result, status_code, headers, body
+
+        if _is_rate_limit_response(
+            status_code, headers, result.stderr or "", body or result.stdout or ""
+        ):
+            wait_seconds, reset_epoch, resource = _compute_rate_limit_wait(
+                rl_info,
+                rl_waits,
+                wall_clock=wall_clock,
+                use_jitter=use_jitter,
+            )
+            if deadline_mono is not None:
+                budget = deadline_mono - mono_clock()
+                if budget <= 0 or wait_seconds > budget:
+                    raise RateLimitTimeoutError(
+                        (
+                            f"GitHub {resource} rate limit reset requires waiting "
+                            f"{wait_seconds:.1f}s, exceeding remaining timeout budget"
+                        ),
+                        wait_seconds=wait_seconds,
+                        reset_epoch=reset_epoch,
+                        resource=resource,
+                    )
+            if rl_waits >= max_rate_limit_waits:
+                detail = (result.stderr or body or result.stdout or "").strip()
+                raise CiWatchError(
+                    f"gh {' '.join(args)} exceeded rate-limit wait retries: {detail}"
+                )
+            if session is not None and session.on_rate_limit_wait is not None:
+                session.on_rate_limit_wait(
+                    {
+                        "event": "rate_limit_wait",
+                        "resource": resource,
+                        "wait_seconds": round(wait_seconds, 2),
+                        "reset_epoch": reset_epoch,
+                        "remaining": rl_info.remaining if rl_info else None,
+                    }
+                )
+            sleeper(wait_seconds)
+            rl_waits += 1
+            continue
+
+        transient_attempts += 1
+        if transient_attempts < max_transient_attempts and is_transient_gh_error(
+            result.stderr or "",
+            result.stdout or "",
+        ):
+            delay = min(max_delay, base_delay * (2 ** (transient_attempts - 1))) + (
+                random.uniform(0.0, 0.5) if use_jitter else 0.0
+            )
+            sleeper(delay)
+            continue
+
+        detail = (result.stderr or body or result.stdout or "").strip()
+        raise CiWatchError(
+            f"gh {' '.join(args)} failed (exit {result.returncode}): {detail}"
+        )
+
+
 def _gh_api_json(
     endpoint: str,
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    session: ApiSession | None = None,
+    use_etag: bool = True,
 ) -> Any:
-    """Fetch JSON from ``gh api <endpoint>``."""
-    raw = _run_gh_text(["api", endpoint], runner=runner)
+    """Fetch JSON from ``gh api -i <endpoint>`` with optional ETag/304 caching."""
+    args = ["api", "-i"]
+    if (
+        use_etag
+        and session is not None
+        and endpoint in session.etags
+        and endpoint in session.payloads
+    ):
+        args.extend(["-H", f"If-None-Match: {session.etags[endpoint]}"])
+    args.append(endpoint)
+
+    _, status_code, headers, body = _run_gh_api_with_rate_limit(
+        args,
+        runner=runner,
+        session=session,
+        default_resource="core",
+    )
+
+    if status_code == 304 and session is not None and endpoint in session.payloads:
+        return session.payloads[endpoint]
+
     try:
-        return json.loads(raw)
+        data = json.loads(body)
     except json.JSONDecodeError as exc:
         raise CiWatchError(f"Invalid JSON from gh api {endpoint}: {exc}") from exc
+
+    if session is not None:
+        if "etag" in headers and headers["etag"]:
+            session.etags[endpoint] = headers["etag"]
+            session.payloads[endpoint] = data
+        session.tick_modified = True
+    return data
+
+
+def _gh_api_graphql(
+    query: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    session: ApiSession | None = None,
+) -> dict[str, Any]:
+    """Execute a GitHub GraphQL query via ``gh api -i graphql`` with rate-limit handling."""
+    args = ["api", "-i", "graphql", "-f", f"query={query}"]
+    sleeper = session.sleep_fn if session is not None else time.sleep
+    wall_clock = session.wall_clock if session is not None else time.time
+    mono_clock = session.mono_clock if session is not None else time.monotonic
+    deadline_mono = session.deadline_mono if session is not None else None
+    use_jitter = sleeper is time.sleep
+
+    for rl_attempt in range(6):
+        _, _, headers, body = _run_gh_api_with_rate_limit(
+            args,
+            runner=runner,
+            session=session,
+            default_resource="graphql",
+        )
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise CiWatchError(f"Invalid JSON from gh api graphql: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise CiWatchError(
+                f"Expected JSON object from gh api graphql, got {type(payload).__name__}"
+            )
+
+        data = payload.get("data")
+        if isinstance(data, dict) and session is not None:
+            rl_node = data.get("rateLimit")
+            if isinstance(rl_node, dict):
+                prev = session.rate_limits.get("graphql")
+                remaining = rl_node.get("remaining")
+                reset_epoch = _parse_iso_epoch(str(rl_node.get("resetAt") or "")) or (
+                    prev.reset_epoch if prev else None
+                )
+                if isinstance(remaining, int):
+                    session.rate_limits["graphql"] = RateLimitInfo(
+                        resource="graphql",
+                        limit=prev.limit if prev else None,
+                        remaining=remaining,
+                        reset_epoch=reset_epoch,
+                    )
+
+        errors = payload.get("errors")
+        if isinstance(errors, list) and errors:
+            is_rl_error = any(
+                isinstance(err, dict)
+                and (
+                    str(err.get("type") or "").upper() == "RATE_LIMITED"
+                    or "rate limit" in str(err.get("message") or "").lower()
+                )
+                for err in errors
+            )
+            if is_rl_error:
+                rl_info = (
+                    session.rate_limits.get("graphql") if session is not None else None
+                )
+                if rl_info is None and headers:
+                    rl_info = ApiSession().update_rate_limit_from_headers(
+                        headers, default_resource="graphql"
+                    )
+                wait_seconds, reset_epoch, resource = _compute_rate_limit_wait(
+                    rl_info,
+                    rl_attempt,
+                    wall_clock=wall_clock,
+                    use_jitter=use_jitter,
+                )
+                if deadline_mono is not None:
+                    budget = deadline_mono - mono_clock()
+                    if budget <= 0 or wait_seconds > budget:
+                        raise RateLimitTimeoutError(
+                            (
+                                f"GitHub {resource} rate limit reset requires waiting "
+                                f"{wait_seconds:.1f}s, exceeding remaining timeout budget"
+                            ),
+                            wait_seconds=wait_seconds,
+                            reset_epoch=reset_epoch,
+                            resource=resource,
+                        )
+                if rl_attempt >= 5:
+                    raise CiWatchError(
+                        f"GraphQL rate limit retries exhausted: {errors}"
+                    )
+                if session is not None and session.on_rate_limit_wait is not None:
+                    session.on_rate_limit_wait(
+                        {
+                            "event": "rate_limit_wait",
+                            "resource": resource,
+                            "wait_seconds": round(wait_seconds, 2),
+                            "reset_epoch": reset_epoch,
+                            "remaining": rl_info.remaining if rl_info else None,
+                        }
+                    )
+                sleeper(wait_seconds)
+                continue
+            if not isinstance(data, dict) or not data:
+                raise CiWatchError(f"GraphQL query failed: {errors}")
+
+        if not isinstance(data, dict):
+            raise CiWatchError("GraphQL response missing 'data' object")
+        return payload
+
+    raise CiWatchError("GraphQL rate limit retries exhausted")
 
 
 def _append_query_param(endpoint: str, key: str, value: Any) -> str:
@@ -243,6 +712,7 @@ def _gh_api_paginated(
     *,
     per_page: int = 100,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    session: ApiSession | None = None,
 ) -> list[dict[str, Any]]:
     """Paginate an object-wrapped GitHub REST list endpoint (e.g. check_runs, jobs)."""
     collected: list[dict[str, Any]] = []
@@ -250,7 +720,7 @@ def _gh_api_paginated(
     while True:
         paged = _append_query_param(endpoint, "per_page", per_page)
         paged = _append_query_param(paged, "page", page)
-        payload = _gh_api_json(paged, runner=runner)
+        payload = _gh_api_json(paged, runner=runner, session=session)
         if not isinstance(payload, dict):
             raise CiWatchError(
                 f"Expected JSON object from {paged}, got {type(payload).__name__}"
@@ -482,23 +952,45 @@ def check_superseded(
     target: WatchTarget,
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    session: ApiSession | None = None,
 ) -> str | None:
     """Return the new SHA if a PR or branch head moved past ``target.sha``."""
     if target.kind == "pr" and target.pr_number is not None:
         data = _gh_api_json(
-            f"repos/{target.repo}/pulls/{target.pr_number}", runner=runner
+            f"repos/{target.repo}/pulls/{target.pr_number}",
+            runner=runner,
+            session=session,
         )
         current_sha = str(((data.get("head") or {}).get("sha")) or "")
         if current_sha and current_sha != target.sha:
             return current_sha
     elif target.kind == "branch" and target.branch is not None:
         data = _gh_api_json(
-            f"repos/{target.repo}/commits/{target.branch}", runner=runner
+            f"repos/{target.repo}/commits/{target.branch}",
+            runner=runner,
+            session=session,
         )
         current_sha = str(data.get("sha") or "")
         if current_sha and current_sha != target.sha:
             return current_sha
     return None
+
+
+def _write_json_atomic(path: Path, payload_obj: dict[str, Any]) -> None:
+    """Atomically write JSON to ``path`` via a sibling temporary file + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(payload_obj, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def load_state_file(
@@ -540,30 +1032,75 @@ def save_state_file(
     """Atomically write cursor state via a sibling temporary file + ``os.replace``."""
     if path is None:
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = (
-        json.dumps(
-            {
-                "repo": repo,
-                "sha": sha,
-                "seen": sorted(seen_entities),
-                "seen_annotations": sorted(seen_annotations),
-            },
-            indent=2,
-        )
-        + "\n"
+    _write_json_atomic(
+        path,
+        {
+            "repo": repo,
+            "sha": sha,
+            "seen": sorted(seen_entities),
+            "seen_annotations": sorted(seen_annotations),
+        },
     )
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+
+
+def _target_key(repo: str, pr_number: int | None) -> str:
+    return f"{repo}#{pr_number}" if pr_number is not None else repo
+
+
+def load_multi_state_file(
+    path: Path | None, targets: Sequence[WatchTarget]
+) -> dict[str, tuple[set[str], set[str]]]:
+    """Load per-target ``(seen_entities, seen_annotations)`` from a v2 state file."""
+    result = {_target_key(t.repo, t.pr_number): (set(), set()) for t in targets}
+    if path is None or not path.is_file():
+        return result
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return result
+    if not isinstance(payload, dict) or payload.get("version") != 2:
+        return result
+    entries = payload.get("targets")
+    if not isinstance(entries, dict):
+        return result
+    for t in targets:
+        key = _target_key(t.repo, t.pr_number)
+        entry = entries.get(key)
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("repo") != t.repo or entry.get("sha") != t.sha:
+            continue
+        seen = entry.get("seen", [])
+        seen_anns = entry.get("seen_annotations", [])
+        result[key] = (
+            {str(item) for item in seen if isinstance(item, str)}
+            if isinstance(seen, list)
+            else set(),
+            {str(item) for item in seen_anns if isinstance(item, str)}
+            if isinstance(seen_anns, list)
+            else set(),
+        )
+    return result
+
+
+def save_multi_state_file(
+    path: Path | None,
+    states: Sequence[tuple[WatchTarget, set[str], set[str]]],
+) -> None:
+    """Atomically write per-target cursor state in v2 multi-target format."""
+    if path is None:
+        return
+    encoded_targets: dict[str, dict[str, Any]] = {}
+    for target, seen_entities, seen_annotations in states:
+        key = _target_key(target.repo, target.pr_number)
+        encoded_targets[key] = {
+            "repo": target.repo,
+            "pr_number": target.pr_number,
+            "sha": target.sha,
+            "seen": sorted(seen_entities),
+            "seen_annotations": sorted(seen_annotations),
+        }
+    _write_json_atomic(path, {"version": 2, "targets": encoded_targets})
 
 
 def _annotation_fingerprint(entity_key: str, ann: dict[str, Any]) -> str:
@@ -605,11 +1142,13 @@ def _fetch_failure_annotations(
     *,
     allow_generic_only: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    session: ApiSession | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch up to 50 annotations for ``check_run_id`` and filter failure-level items."""
     raw = _gh_api_json(
         f"repos/{repo}/check-runs/{check_run_id}/annotations?per_page=50",
         runner=runner,
+        session=session,
     )
     if not isinstance(raw, list):
         return []
@@ -634,6 +1173,35 @@ def _fetch_failure_annotations(
     if allow_generic_only:
         return generic[:MAX_ANNOTATIONS_PER_ALERT]
     return []
+
+
+def _fetch_failure_annotations_cached(
+    repo: str,
+    check_run_id: int,
+    annotations_count: int,
+    *,
+    allow_generic_only: bool = False,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    session: ApiSession | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch failure annotations unless ``annotations_count`` is unchanged in ``session``."""
+    if annotations_count <= 0:
+        return []
+    cache_key = (repo, check_run_id, allow_generic_only)
+    if session is not None:
+        cached = session.annotations_cache.get(cache_key)
+        if cached is not None and cached[0] == annotations_count:
+            return cached[1]
+    result = _fetch_failure_annotations(
+        repo,
+        check_run_id,
+        allow_generic_only=allow_generic_only,
+        runner=runner,
+        session=session,
+    )
+    if session is not None:
+        session.annotations_cache[cache_key] = (annotations_count, result)
+    return result
 
 
 def _fetch_job_log_tail(
@@ -706,6 +1274,25 @@ def _build_resume_command(target: WatchTarget, config: WatchConfig) -> str:
     return " ".join(parts)
 
 
+def _build_multi_resume_command(
+    targets: Sequence[WatchTarget], config: WatchConfig
+) -> str:
+    """Build a concrete command hint to resume watching a multi-PR target set."""
+    invoked = Path(sys.argv[0]).name if sys.argv else "ci-watch.py"
+    parts = (
+        ["ci-watch"] if invoked == "ci-watch" else ["python3", "scripts/ci-watch.py"]
+    )
+    for target in targets:
+        parts.extend(["--target", _target_key(target.repo, target.pr_number)])
+    state_hint = (
+        str(config.state_file)
+        if config.state_file is not None
+        else "/tmp/ci-watch-multi.json"
+    )
+    parts.extend(["--state-file", state_hint, "--json"])
+    return " ".join(parts)
+
+
 def _find_superseded_cancelled_run_ids(
     workflow_runs: Sequence[dict[str, Any]],
 ) -> set[int]:
@@ -742,6 +1329,7 @@ def collect_snapshot(
     *,
     seen_annotations: set[str] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    session: ApiSession | None = None,
 ) -> tuple[list[FailureAlert], set[str], dict[str, Any]]:
     """Query GitHub CI endpoints and detect newly failed steps, annotations, jobs, or statuses."""
     seen_anns = seen_annotations if seen_annotations is not None else set()
@@ -756,6 +1344,7 @@ def collect_snapshot(
         f"repos/{target.repo}/commits/{target.sha}/check-runs",
         "check_runs",
         runner=runner,
+        session=session,
     )
     check_runs_by_id = {
         cr["id"]: cr for cr in check_runs if isinstance(cr.get("id"), int)
@@ -763,7 +1352,9 @@ def collect_snapshot(
 
     if target.kind == "run" and target.run_id is not None:
         run_obj = _gh_api_json(
-            f"repos/{target.repo}/actions/runs/{target.run_id}", runner=runner
+            f"repos/{target.repo}/actions/runs/{target.run_id}",
+            runner=runner,
+            session=session,
         )
         workflow_runs = [run_obj] if isinstance(run_obj, dict) else []
     else:
@@ -771,6 +1362,7 @@ def collect_snapshot(
             f"repos/{target.repo}/actions/runs?head_sha={target.sha}",
             "workflow_runs",
             runner=runner,
+            session=session,
         )
 
     superseded_run_ids = (
@@ -787,6 +1379,7 @@ def collect_snapshot(
     observed_run_ids: set[int] = set(superseded_run_ids)
     counts = {"total": 0, "pending": 0, "passed": 0, "failed": 0}
     running_jobs: list[str] = []
+    active_in_progress = 0
 
     def had_prior_ann(entity_key: str) -> bool:
         prefix = f"ann:{entity_key}:"
@@ -802,11 +1395,19 @@ def collect_snapshot(
         run_name = str(run.get("name") or f"run-{run_id}")
         run_status = str(run.get("status") or "")
         run_conclusion = str(run.get("conclusion") or "")
+        run_attempt = run.get("run_attempt")
 
-        if run_id in completed_ok_runs:
-            cached = completed_ok_runs[run_id]
+        cached = completed_ok_runs.get(run_id)
+        if (
+            cached is not None
+            and run_status == "completed"
+            and cached.get("run_attempt") == run_attempt
+            and cached.get("conclusion") == run_conclusion
+        ):
             counts["total"] += cached["total"]
             counts["passed"] += cached["passed"]
+            counts["failed"] += cached.get("failed", 0)
+            all_failed_entities.update(cached.get("failed_entities", ()))
             observed_job_ids.update(cached["job_ids"])
             continue
 
@@ -821,20 +1422,24 @@ def collect_snapshot(
             f"repos/{target.repo}/actions/runs/{run_id}/jobs",
             "jobs",
             runner=runner,
+            session=session,
         )
         if not jobs and run_status in PENDING_STATUSES:
             if not _matches_any(run_name, config.ignore_checks):
                 counts["total"] += 1
                 counts["pending"] += 1
+                if run_status == "in_progress":
+                    active_in_progress += 1
                 running_jobs.append(f"{run_name} ({run_status})")
             continue
 
         run_total = 0
         run_passed = 0
+        run_failed = 0
+        run_failed_entities: list[str] = []
         run_job_ids: list[int] = []
-        run_all_ok = (
-            run_status == "completed" and run_conclusion in non_failing_terminal
-        )
+        run_all_jobs_completed = bool(jobs)
+        run_has_unseen_cancelled = False
 
         for job in jobs:
             job_id = job.get("id")
@@ -876,11 +1481,13 @@ def collect_snapshot(
             if job_status == "completed":
                 if job_conclusion in failure_conclusions:
                     annotations = (
-                        _fetch_failure_annotations(
+                        _fetch_failure_annotations_cached(
                             target.repo,
                             job_id,
+                            annotations_count,
                             allow_generic_only=True,
                             runner=runner,
+                            session=session,
                         )
                         if entity_key not in seen_entities and annotations_count > 0
                         else []
@@ -893,9 +1500,15 @@ def collect_snapshot(
                         counts["total"] -= 1
                         run_total -= 1
                         continue
-                    run_all_ok = False
+                    if (
+                        job_conclusion == "cancelled"
+                        and entity_key not in seen_entities
+                    ):
+                        run_has_unseen_cancelled = True
                     all_failed_entities.add(entity_key)
+                    run_failed_entities.append(entity_key)
                     counts["failed"] += 1
+                    run_failed += 1
                     if entity_key not in seen_entities:
                         unseen_specific = [
                             ann
@@ -944,8 +1557,10 @@ def collect_snapshot(
                     run_passed += 1
                 continue
 
-            run_all_ok = False
+            run_all_jobs_completed = False
             counts["pending"] += 1
+            if job_status == "in_progress":
+                active_in_progress += 1
             running_jobs.append(qualified_name)
             if config.strict_job_only:
                 continue
@@ -953,15 +1568,13 @@ def collect_snapshot(
             if failed_steps:
                 all_failed_entities.add(entity_key)
                 if entity_key not in seen_entities:
-                    annotations = (
-                        _fetch_failure_annotations(
-                            target.repo,
-                            job_id,
-                            allow_generic_only=False,
-                            runner=runner,
-                        )
-                        if annotations_count > 0
-                        else []
+                    annotations = _fetch_failure_annotations_cached(
+                        target.repo,
+                        job_id,
+                        annotations_count,
+                        allow_generic_only=False,
+                        runner=runner,
+                        session=session,
                     )
                     unseen_anns = [
                         ann
@@ -991,11 +1604,13 @@ def collect_snapshot(
                             )
                         )
             elif annotations_count > 0:
-                annotations = _fetch_failure_annotations(
+                annotations = _fetch_failure_annotations_cached(
                     target.repo,
                     job_id,
+                    annotations_count,
                     allow_generic_only=False,
                     runner=runner,
+                    session=session,
                 )
                 unseen_anns = [
                     ann
@@ -1020,11 +1635,23 @@ def collect_snapshot(
                         )
                     )
 
-        if run_all_ok and run_total == run_passed:
+        if (
+            run_status == "completed"
+            and run_all_jobs_completed
+            and not run_has_unseen_cancelled
+            and (
+                (run_conclusion in non_failing_terminal and run_total == run_passed)
+                or run_failed > 0
+            )
+        ):
             completed_ok_runs[run_id] = {
                 "total": run_total,
                 "passed": run_passed,
+                "failed": run_failed,
+                "failed_entities": sorted(run_failed_entities),
                 "job_ids": run_job_ids,
+                "run_attempt": run_attempt,
+                "conclusion": run_conclusion,
             }
 
     if target.kind != "run":
@@ -1053,11 +1680,13 @@ def collect_snapshot(
             if cr_status == "completed":
                 if cr_conclusion in failure_conclusions:
                     annotations = (
-                        _fetch_failure_annotations(
+                        _fetch_failure_annotations_cached(
                             target.repo,
                             cr_id,
+                            annotations_count,
                             allow_generic_only=True,
                             runner=runner,
+                            session=session,
                         )
                         if entity_key not in seen_entities and annotations_count > 0
                         else []
@@ -1106,13 +1735,17 @@ def collect_snapshot(
                     counts["passed"] += 1
             else:
                 counts["pending"] += 1
+                if cr_status == "in_progress":
+                    active_in_progress += 1
                 running_jobs.append(cr_name)
                 if not config.strict_job_only and annotations_count > 0:
-                    annotations = _fetch_failure_annotations(
+                    annotations = _fetch_failure_annotations_cached(
                         target.repo,
                         cr_id,
+                        annotations_count,
                         allow_generic_only=False,
                         runner=runner,
+                        session=session,
                     )
                     unseen_anns = [
                         ann
@@ -1137,7 +1770,9 @@ def collect_snapshot(
                         )
 
         status_payload = _gh_api_json(
-            f"repos/{target.repo}/commits/{target.sha}/status", runner=runner
+            f"repos/{target.repo}/commits/{target.sha}/status",
+            runner=runner,
+            session=session,
         )
         seen_contexts: set[str] = set()
         raw_statuses = (
@@ -1178,6 +1813,7 @@ def collect_snapshot(
                     )
             elif state == "pending":
                 counts["pending"] += 1
+                active_in_progress += 1
                 running_jobs.append(context)
             else:
                 counts["passed"] += 1
@@ -1188,28 +1824,74 @@ def collect_snapshot(
         "running_jobs": running_jobs,
         "_new_entity_keys": sorted(new_entity_keys),
         "_new_annotation_fps": sorted(new_annotation_fps),
+        "_all_queued": counts["pending"] > 0 and active_in_progress == 0,
     }
     return new_alerts, all_failed_entities, summary
+
+
+def compute_next_interval(
+    config: WatchConfig,
+    *,
+    all_queued: bool,
+    unchanged_streak: int,
+    remaining_quota: int | None,
+    is_startup_wait: bool = False,
+) -> float:
+    """Compute adaptive polling interval factoring queued state, 304 streak, and quota."""
+    next_interval = config.interval
+    if config.adaptive_interval and not is_startup_wait:
+        cap = max(config.interval, config.max_interval)
+        if all_queued:
+            queued_base = min(cap, max(config.interval, 30.0))
+            next_interval = min(cap, queued_base * (1.5 ** min(unchanged_streak, 2)))
+        elif unchanged_streak >= 3:
+            active_cap = min(cap, max(config.interval, 30.0))
+            next_interval = min(
+                active_cap, config.interval * (1.5 ** min(unchanged_streak - 2, 3))
+            )
+
+    if remaining_quota is not None:
+        if remaining_quota < 100:
+            next_interval = max(next_interval, 120.0)
+        elif remaining_quota < 300:
+            next_interval = max(next_interval, 60.0)
+        elif remaining_quota < 1000:
+            next_interval = max(next_interval, 30.0)
+
+    return next_interval
 
 
 def _format_text_event(payload: dict[str, Any]) -> str:
     """Format an event dictionary as concise human/agent-readable text."""
     event = payload.get("event", "")
     repo = payload.get("repo", "")
+    pr_num = payload.get("pr_number")
+    target_label = f"{repo}#{pr_num}" if repo and pr_num is not None else repo
     sha_short = str(payload.get("sha", ""))[:8]
+    ref_label = f"{target_label}@{sha_short}" if sha_short else target_label
     summary = payload.get("summary") or {}
 
     if event == "watch_started":
-        return f"[ci-watch] watching {repo}@{sha_short} (mode={payload.get('mode')})"
+        if isinstance(payload.get("targets"), list):
+            labels = ", ".join(
+                f"{t.get('repo')}#{t.get('pr_number')}" for t in payload["targets"]
+            )
+            return f"[ci-watch] watching {labels} (mode={payload.get('mode')})"
+        return f"[ci-watch] watching {ref_label} (mode={payload.get('mode')})"
     if event == "superseded":
         return (
-            f"[ci-watch] superseded: head moved from {str(payload.get('old_sha', ''))[:8]} "
-            f"to {str(payload.get('new_sha', ''))[:8]}"
+            f"[ci-watch] superseded {target_label}: head moved from "
+            f"{str(payload.get('old_sha', ''))[:8]} to {str(payload.get('new_sha', ''))[:8]}"
+        )
+    if event == "rate_limit_wait":
+        return (
+            f"[ci-watch] rate limit ({payload.get('resource', 'core')}): "
+            f"sleeping {payload.get('wait_seconds', 0)}s until reset"
         )
     if event == "early_failure":
         lines = [
             (
-                f"[ci-watch] EARLY FAILURE on {repo}@{sha_short} "
+                f"[ci-watch] EARLY FAILURE on {ref_label} "
                 f"(pending={summary.get('pending', 0)}, passed={summary.get('passed', 0)}, "
                 f"failed_entities={summary.get('early_failed_entities', 0)})"
             )
@@ -1239,18 +1921,34 @@ def _format_text_event(payload: dict[str, Any]) -> str:
             lines.append(f"  resume: {payload['resume_command']}")
         return "\n".join(lines)
     if event == "all_passed":
+        if isinstance(payload.get("targets"), list):
+            return (
+                f"[ci-watch] ALL PASSED across {len(payload['targets'])} PRs "
+                f"({summary.get('passed', 0)}/{summary.get('total', 0)} checks)"
+            )
         return (
-            f"[ci-watch] ALL PASSED on {repo}@{sha_short} "
+            f"[ci-watch] ALL PASSED on {ref_label} "
             f"({summary.get('passed', 0)}/{summary.get('total', 0)} checks)"
         )
     if event == "completed_with_failures":
+        if isinstance(payload.get("targets"), list):
+            return (
+                f"[ci-watch] COMPLETED WITH FAILURES across {len(payload['targets'])} PRs "
+                f"(passed={summary.get('passed', 0)}, failed_entities={summary.get('early_failed_entities', 0)})"
+            )
         return (
-            f"[ci-watch] COMPLETED WITH FAILURES on {repo}@{sha_short} "
+            f"[ci-watch] COMPLETED WITH FAILURES on {ref_label} "
             f"(passed={summary.get('passed', 0)}, failed_entities={summary.get('early_failed_entities', 0)})"
         )
-    if event in {"timeout", "no_checks_appeared"}:
+    if event == "multi_complete":
         return (
-            f"[ci-watch] {event.upper()} on {repo}@{sha_short} "
+            f"[ci-watch] MULTI COMPLETE across {len(payload.get('targets', []))} PRs "
+            f"(elapsed={payload.get('elapsed_seconds', 0)}s)"
+        )
+    if event in {"timeout", "no_checks_appeared"}:
+        reason = f" reason={payload['reason']}" if payload.get("reason") else ""
+        return (
+            f"[ci-watch] {event.upper()} on {ref_label}{reason} "
             f"(total={summary.get('total', 0)}, pending={summary.get('pending', 0)})"
         )
     return json.dumps(payload)
@@ -1278,6 +1976,7 @@ def watch_ci(
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], Any] = time.sleep,
     out: Any = None,
+    wall_clock: Callable[[], float] = time.time,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Run the early-alert CI watch loop and return ``(exit_code, emitted_events)``."""
     stream_out = out if out is not None else sys.stdout
@@ -1295,10 +1994,26 @@ def watch_ci(
     emitted_events: list[dict[str, Any]] = []
     start_time = clock()
     settled_once = False
+    unchanged_streak = 0
 
     def emit(payload: dict[str, Any]) -> None:
         emitted_events.append(payload)
         _emit_event(payload, json_output=config.json_output, out=stream_out)
+
+    def handle_rate_limit_wait(wait_payload: dict[str, Any]) -> None:
+        if config.mode == "stream":
+            emit(wait_payload)
+        else:
+            sys.stderr.write(_format_text_event(wait_payload) + "\n")
+            sys.stderr.flush()
+
+    session = ApiSession(
+        wall_clock=wall_clock,
+        mono_clock=clock,
+        sleep_fn=sleep_fn,
+        deadline_mono=start_time + config.timeout,
+        on_rate_limit_wait=handle_rate_limit_wait,
+    )
 
     if config.mode == "stream":
         emit(
@@ -1315,29 +2030,57 @@ def watch_ci(
         )
 
     while True:
-        new_sha = check_superseded(target, runner=runner)
-        if new_sha is not None:
+        session.tick_modified = False
+        try:
+            new_sha = check_superseded(target, runner=runner, session=session)
+            if new_sha is not None:
+                emit(
+                    {
+                        "event": "superseded",
+                        "repo": target.repo,
+                        "target_kind": target.kind,
+                        "old_sha": target.sha,
+                        "new_sha": new_sha,
+                    }
+                )
+                return EXIT_SUPERSEDED, emitted_events
+
+            new_alerts, all_failed_entities, raw_summary = collect_snapshot(
+                target,
+                config,
+                seen_entities,
+                completed_ok_runs,
+                seen_annotations=seen_annotations,
+                runner=runner,
+                session=session,
+            )
+        except RateLimitTimeoutError as exc:
+            elapsed = clock() - start_time
             emit(
                 {
-                    "event": "superseded",
+                    "event": "timeout",
+                    "reason": "rate_limit_reset_exceeds_timeout",
                     "repo": target.repo,
                     "target_kind": target.kind,
-                    "old_sha": target.sha,
-                    "new_sha": new_sha,
+                    "sha": target.sha,
+                    "elapsed_seconds": round(elapsed, 2),
+                    "rate_limit_resource": exc.resource,
+                    "rate_limit_reset_epoch": exc.reset_epoch,
+                    "rate_limit_wait_seconds": round(exc.wait_seconds, 2),
+                    "summary": {
+                        "total": 0,
+                        "pending": 0,
+                        "passed": 0,
+                        "failed": 0,
+                        "early_failed_entities": len(known_failed_entities),
+                    },
                 }
             )
-            return EXIT_SUPERSEDED, emitted_events
+            return EXIT_TIMEOUT, emitted_events
 
-        new_alerts, all_failed_entities, raw_summary = collect_snapshot(
-            target,
-            config,
-            seen_entities,
-            completed_ok_runs,
-            seen_annotations=seen_annotations,
-            runner=runner,
-        )
         new_entity_keys = set(raw_summary.pop("_new_entity_keys", []))
         new_annotation_fps = set(raw_summary.pop("_new_annotation_fps", []))
+        all_queued = bool(raw_summary.pop("_all_queued", False))
 
         immediate_alerts = [
             alert for alert in new_alerts if alert.conclusion != "cancelled"
@@ -1385,6 +2128,16 @@ def watch_ci(
                 seen_entities,
                 seen_annotations,
             )
+
+        if (
+            session.tick_modified
+            or emit_alerts
+            or new_entity_keys
+            or new_annotation_fps
+        ):
+            unchanged_streak = 0
+        else:
+            unchanged_streak += 1
 
         summary_with_known = {
             **raw_summary,
@@ -1490,12 +2243,716 @@ def watch_ci(
             return EXIT_TIMEOUT, emitted_events
 
         remaining = max(0.0, config.timeout - elapsed)
-        sleep_step = (
-            min(config.interval, config.settle_seconds, remaining)
-            if deferred_keys and config.settle_seconds > 0
-            else min(config.interval, remaining)
-        )
+        if deferred_keys and config.settle_seconds > 0:
+            sleep_step = min(config.interval, config.settle_seconds, remaining)
+        else:
+            adaptive_step = compute_next_interval(
+                config,
+                all_queued=all_queued,
+                unchanged_streak=unchanged_streak,
+                remaining_quota=session.min_remaining_quota("core"),
+                is_startup_wait=not checks_ready,
+            )
+            sleep_step = min(adaptive_step, remaining)
         sleep_fn(sleep_step)
+
+
+def _split_owner_repo(repo: str) -> tuple[str, str]:
+    """Validate and split ``OWNER/REPO`` for safe GraphQL interpolation."""
+    if "/" not in repo:
+        raise CiWatchError(f"Invalid repository {repo!r}; expected OWNER/REPO")
+    owner, name = repo.split("/", 1)
+    if not _OWNER_REPO_PART_RE.match(owner) or not _OWNER_REPO_PART_RE.match(name):
+        raise CiWatchError(f"Invalid repository name {repo!r}")
+    return owner, name
+
+
+def parse_target_spec(spec: str, *, default_repo: str | None = None) -> tuple[str, int]:
+    """Parse ``OWNER/REPO#PR`` (or ``#PR`` when ``default_repo`` is set)."""
+    raw = spec.strip()
+    match = _TARGET_SPEC_RE.match(raw)
+    if not match:
+        raise CiWatchError(
+            f"Invalid --target {spec!r}; expected OWNER/REPO#PR (or #PR with --repo)"
+        )
+    repo_part, pr_str = match.groups()
+    pr_num = int(pr_str)
+    if pr_num <= 0:
+        raise CiWatchError(f"Invalid PR number in --target {spec!r}; must be > 0")
+    repo = repo_part or default_repo
+    if not repo:
+        raise CiWatchError(
+            f"--target {spec!r} requires OWNER/REPO or --repo OWNER/REPO"
+        )
+    _split_owner_repo(repo)
+    return repo, pr_num
+
+
+def _build_multi_pr_graphql_query(
+    targets: Sequence[tuple[str, int]], *, include_rollup: bool
+) -> str:
+    """Build a single aliased GraphQL query for multiple ``(repo, pr_number)`` pairs."""
+    blocks: list[str] = []
+    rollup_fragment = (
+        """
+          commits(last: 1) {
+            nodes {
+              commit {
+                statusCheckRollup {
+                  state
+                  contexts(first: 100) {
+                    totalCount
+                    nodes {
+                      __typename
+                      ... on CheckRun { databaseId name status conclusion }
+                      ... on StatusContext { id context state }
+                    }
+                  }
+                }
+              }
+            }
+          }"""
+        if include_rollup
+        else ""
+    )
+    for idx, (repo, pr_number) in enumerate(targets):
+        owner, name = _split_owner_repo(repo)
+        if pr_number <= 0:
+            raise CiWatchError(f"Invalid PR number {pr_number} for {repo}")
+        blocks.append(
+            f'  t{idx}: repository(owner: "{owner}", name: "{name}") {{\n'
+            f"    pullRequest(number: {pr_number}) {{\n"
+            f"      number\n"
+            f"      headRefOid\n"
+            f"      url\n"
+            f"      state{rollup_fragment}\n"
+            f"    }}\n"
+            f"  }}"
+        )
+    body = "\n".join(blocks)
+    return f"query {{\n{body}\n  rateLimit {{ remaining resetAt cost }}\n}}"
+
+
+def resolve_multi_targets(
+    pr_specs: Sequence[tuple[str, int]],
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    session: ApiSession | None = None,
+) -> list[WatchTarget]:
+    """Resolve multiple ``(repo, pr_number)`` pairs via a single GraphQL query."""
+    if not pr_specs:
+        raise CiWatchError("No PR targets supplied")
+    query = _build_multi_pr_graphql_query(pr_specs, include_rollup=False)
+    payload = _gh_api_graphql(query, runner=runner, session=session)
+    data = payload.get("data") or {}
+    targets: list[WatchTarget] = []
+    for idx, (repo, pr_num) in enumerate(pr_specs):
+        repo_node = data.get(f"t{idx}") or {}
+        pr_node = repo_node.get("pullRequest") if isinstance(repo_node, dict) else None
+        if not isinstance(pr_node, dict):
+            raise CiWatchError(f"PR #{pr_num} in {repo} not found")
+        head_sha = str(pr_node.get("headRefOid") or "")
+        if not head_sha:
+            raise CiWatchError(f"PR #{pr_num} in {repo} has no head SHA.")
+        targets.append(
+            WatchTarget(
+                repo=repo,
+                kind="pr",
+                sha=head_sha,
+                pr_number=pr_num,
+                url=str(pr_node.get("url") or ""),
+            )
+        )
+    return targets
+
+
+def fetch_multi_pr_rollup(
+    targets: Sequence[WatchTarget],
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    session: ApiSession | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Fetch head SHA and ``statusCheckRollup`` for multiple PRs in 1 GraphQL call."""
+    pr_specs: list[tuple[str, int]] = []
+    for target in targets:
+        if target.pr_number is None:
+            raise CiWatchError(
+                f"Multi-PR rollup requires PR target, got {target.repo} ({target.kind})"
+            )
+        pr_specs.append((target.repo, target.pr_number))
+
+    query = _build_multi_pr_graphql_query(pr_specs, include_rollup=True)
+    payload = _gh_api_graphql(query, runner=runner, session=session)
+    data = payload.get("data") or {}
+    rollups: dict[str, dict[str, Any]] = {}
+
+    for idx, target in enumerate(targets):
+        key = _target_key(target.repo, target.pr_number)
+        repo_node = data.get(f"t{idx}") or {}
+        pr_node = repo_node.get("pullRequest") if isinstance(repo_node, dict) else None
+        if not isinstance(pr_node, dict):
+            raise CiWatchError(f"PR #{target.pr_number} in {target.repo} not found")
+        head_sha = str(pr_node.get("headRefOid") or "")
+        commits_nodes = ((pr_node.get("commits") or {}).get("nodes")) or []
+        commit_obj = (
+            (commits_nodes[0].get("commit") or {})
+            if commits_nodes and isinstance(commits_nodes[0], dict)
+            else {}
+        )
+        rollup_obj = commit_obj.get("statusCheckRollup") or {}
+        rollup_state = str(rollup_obj.get("state") or "")
+        contexts_obj = rollup_obj.get("contexts") or {}
+        total_count = int(contexts_obj.get("totalCount") or 0)
+        nodes = [
+            node for node in (contexts_obj.get("nodes") or []) if isinstance(node, dict)
+        ]
+        fp_items = tuple(
+            (
+                str(node.get("__typename") or ""),
+                node.get("databaseId")
+                if node.get("databaseId") is not None
+                else node.get("id"),
+                str(node.get("name") or node.get("context") or ""),
+                str(node.get("status") or ""),
+                str(node.get("conclusion") or ""),
+                str(node.get("state") or ""),
+            )
+            for node in nodes
+        )
+        rollups[key] = {
+            "head_sha": head_sha,
+            "url": str(pr_node.get("url") or target.url),
+            "pr_state": str(pr_node.get("state") or ""),
+            "rollup_state": rollup_state,
+            "total_count": total_count,
+            "contexts": nodes,
+            "fingerprint": (head_sha, rollup_state, total_count, fp_items),
+        }
+    return rollups
+
+
+@dataclass
+class _MultiTargetState:
+    target: WatchTarget
+    key: str
+    seen_entities: set[str]
+    seen_annotations: set[str]
+    known_failed_entities: set[str]
+    completed_ok_runs: dict[int, dict[str, Any]] = field(default_factory=dict)
+    cancelled_first_seen: dict[str, float] = field(default_factory=dict)
+    last_rollup_fp: Any = None
+    last_summary: dict[str, Any] = field(
+        default_factory=lambda: {
+            "total": 0,
+            "pending": 0,
+            "passed": 0,
+            "failed": 0,
+            "early_failed_entities": 0,
+            "running_jobs": [],
+        }
+    )
+    last_all_queued: bool = False
+    settled_once: bool = False
+    snapshotted_terminal: bool = False
+    terminal_status: str | None = None
+    deferred_keys: set[str] = field(default_factory=set)
+    new_sha: str | None = None
+
+
+def watch_multi_ci(
+    targets: Sequence[WatchTarget],
+    config: WatchConfig,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+    out: Any = None,
+    wall_clock: Callable[[], float] = time.time,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Monitor multiple PRs in one process using GraphQL rollups + conditional REST."""
+    if not targets:
+        raise CiWatchError("watch_multi_ci requires at least one target")
+
+    stream_out = out if out is not None else sys.stdout
+    loaded_state = load_multi_state_file(config.state_file, targets)
+    states: list[_MultiTargetState] = []
+    for target in targets:
+        key = _target_key(target.repo, target.pr_number)
+        seen_entities, seen_annotations = loaded_state.get(key, (set(), set()))
+        known_failed = set(seen_entities)
+        for fp in seen_annotations:
+            entity_key = _entity_from_annotation_fp(fp)
+            if entity_key:
+                known_failed.add(entity_key)
+        states.append(
+            _MultiTargetState(
+                target=target,
+                key=key,
+                seen_entities=seen_entities,
+                seen_annotations=seen_annotations,
+                known_failed_entities=known_failed,
+            )
+        )
+
+    emitted_events: list[dict[str, Any]] = []
+    start_time = clock()
+    unchanged_streak = 0
+
+    def emit(payload: dict[str, Any]) -> None:
+        emitted_events.append(payload)
+        _emit_event(payload, json_output=config.json_output, out=stream_out)
+
+    def handle_rate_limit_wait(wait_payload: dict[str, Any]) -> None:
+        if config.mode == "stream":
+            emit(wait_payload)
+        else:
+            sys.stderr.write(_format_text_event(wait_payload) + "\n")
+            sys.stderr.flush()
+
+    session = ApiSession(
+        wall_clock=wall_clock,
+        mono_clock=clock,
+        sleep_fn=sleep_fn,
+        deadline_mono=start_time + config.timeout,
+        on_rate_limit_wait=handle_rate_limit_wait,
+    )
+
+    def persist_all_states() -> None:
+        save_multi_state_file(
+            config.state_file,
+            [(s.target, s.seen_entities, s.seen_annotations) for s in states],
+        )
+
+    def aggregate_summary() -> dict[str, Any]:
+        return {
+            "total": sum(int(s.last_summary.get("total", 0)) for s in states),
+            "pending": sum(int(s.last_summary.get("pending", 0)) for s in states),
+            "passed": sum(int(s.last_summary.get("passed", 0)) for s in states),
+            "failed": sum(int(s.last_summary.get("failed", 0)) for s in states),
+            "early_failed_entities": sum(len(s.known_failed_entities) for s in states),
+        }
+
+    def target_summaries() -> list[dict[str, Any]]:
+        return [
+            {
+                "repo": s.target.repo,
+                "pr_number": s.target.pr_number,
+                "sha": s.target.sha,
+                "status": s.terminal_status or "pending",
+                "summary": s.last_summary,
+            }
+            for s in states
+        ]
+
+    if config.mode == "stream":
+        emit(
+            {
+                "event": "watch_started",
+                "mode": config.mode,
+                "targets": [
+                    {
+                        "repo": s.target.repo,
+                        "pr_number": s.target.pr_number,
+                        "sha": s.target.sha,
+                    }
+                    for s in states
+                ],
+            }
+        )
+
+    while True:
+        active_states = [s for s in states if s.terminal_status is None]
+        if not active_states:
+            break
+
+        session.tick_modified = False
+        tick_changed = False
+        try:
+            rollups = fetch_multi_pr_rollup(
+                [s.target for s in active_states], runner=runner, session=session
+            )
+            for s in active_states:
+                r = rollups[s.key]
+                if r["head_sha"] and r["head_sha"] != s.target.sha:
+                    tick_changed = True
+                    s.terminal_status = "superseded"
+                    s.new_sha = r["head_sha"]
+                    emit(
+                        {
+                            "event": "superseded",
+                            "repo": s.target.repo,
+                            "target_kind": "pr",
+                            "pr_number": s.target.pr_number,
+                            "old_sha": s.target.sha,
+                            "new_sha": r["head_sha"],
+                        }
+                    )
+                    if config.mode == "fail-fast":
+                        return EXIT_SUPERSEDED, emitted_events
+                    continue
+
+                nodes = r["contexts"]
+                total_count = r["total_count"]
+                has_in_progress = any(
+                    (
+                        node.get("__typename") == "CheckRun"
+                        and node.get("status") == "IN_PROGRESS"
+                    )
+                    or (
+                        node.get("__typename") == "StatusContext"
+                        and node.get("state") == "PENDING"
+                    )
+                    for node in nodes
+                )
+                has_queued = any(
+                    node.get("__typename") == "CheckRun"
+                    and node.get("status")
+                    in {"QUEUED", "WAITING", "REQUESTED", "PENDING"}
+                    for node in nodes
+                )
+                all_terminal = (
+                    total_count > 0 and not has_in_progress and not has_queued
+                )
+                rollup_changed = r["fingerprint"] != s.last_rollup_fp
+                if rollup_changed:
+                    tick_changed = True
+
+                need_rest = (
+                    (rollup_changed and total_count > 0)
+                    or (has_in_progress and not config.strict_job_only)
+                    or bool(s.cancelled_first_seen)
+                    or (all_terminal and not s.snapshotted_terminal)
+                )
+
+                if need_rest:
+                    new_alerts, all_failed_entities, raw_summary = collect_snapshot(
+                        s.target,
+                        config,
+                        s.seen_entities,
+                        s.completed_ok_runs,
+                        seen_annotations=s.seen_annotations,
+                        runner=runner,
+                        session=session,
+                    )
+                    new_entity_keys = set(raw_summary.pop("_new_entity_keys", []))
+                    new_annotation_fps = set(raw_summary.pop("_new_annotation_fps", []))
+                    all_queued = bool(raw_summary.pop("_all_queued", False))
+
+                    immediate_alerts = [
+                        alert for alert in new_alerts if alert.conclusion != "cancelled"
+                    ]
+                    cancelled_alerts = [
+                        alert for alert in new_alerts if alert.conclusion == "cancelled"
+                    ]
+                    active_cancelled_keys = {
+                        alert.entity_key for alert in cancelled_alerts
+                    }
+                    for stale_key in list(s.cancelled_first_seen):
+                        if stale_key not in active_cancelled_keys:
+                            s.cancelled_first_seen.pop(stale_key, None)
+
+                    now = clock()
+                    confirmed_alerts: list[FailureAlert] = []
+                    deferred_keys: set[str] = set()
+                    for alert in cancelled_alerts:
+                        first_seen = s.cancelled_first_seen.setdefault(
+                            alert.entity_key, now
+                        )
+                        if (
+                            config.settle_seconds <= 0
+                            or (now - first_seen) >= config.settle_seconds
+                        ):
+                            confirmed_alerts.append(alert)
+                        else:
+                            deferred_keys.add(alert.entity_key)
+
+                    if deferred_keys:
+                        new_entity_keys -= deferred_keys
+                        all_failed_entities = all_failed_entities - deferred_keys
+                        new_annotation_fps = {
+                            fp
+                            for fp in new_annotation_fps
+                            if _entity_from_annotation_fp(fp) not in deferred_keys
+                        }
+
+                    emit_alerts = [*immediate_alerts, *confirmed_alerts]
+                    s.seen_entities.update(new_entity_keys)
+                    s.seen_annotations.update(new_annotation_fps)
+                    s.known_failed_entities.update(all_failed_entities)
+
+                    if new_entity_keys or new_annotation_fps:
+                        tick_changed = True
+                        persist_all_states()
+
+                    summary_with_known = {
+                        **raw_summary,
+                        "early_failed_entities": len(s.known_failed_entities),
+                    }
+                    s.last_rollup_fp = r["fingerprint"]
+                    s.last_summary = summary_with_known
+                    s.last_all_queued = all_queued
+                    s.deferred_keys = deferred_keys
+                    if (
+                        all_terminal
+                        and raw_summary["pending"] == 0
+                        and not deferred_keys
+                    ):
+                        s.snapshotted_terminal = True
+
+                    if emit_alerts:
+                        tick_changed = True
+                        for alert in emit_alerts:
+                            s.known_failed_entities.add(alert.entity_key)
+                        summary_with_known["early_failed_entities"] = len(
+                            s.known_failed_entities
+                        )
+                        emit(
+                            {
+                                "event": "early_failure",
+                                "repo": s.target.repo,
+                                "target_kind": "pr",
+                                "pr_number": s.target.pr_number,
+                                "sha": s.target.sha,
+                                "still_running": raw_summary["pending"] > 0,
+                                "failures": [asdict(alert) for alert in emit_alerts],
+                                "summary": summary_with_known,
+                                "resume_command": _build_multi_resume_command(
+                                    [st.target for st in states], config
+                                ),
+                            }
+                        )
+                        if config.mode == "fail-fast":
+                            return EXIT_FAILURE, emitted_events
+                else:
+                    s.last_rollup_fp = r["fingerprint"]
+                    if not s.snapshotted_terminal:
+                        pending_nodes = [
+                            str(node.get("name") or node.get("context") or "")
+                            for node in nodes
+                            if (
+                                node.get("__typename") == "CheckRun"
+                                and node.get("status")
+                                in {
+                                    "QUEUED",
+                                    "WAITING",
+                                    "REQUESTED",
+                                    "PENDING",
+                                    "IN_PROGRESS",
+                                }
+                            )
+                            or (
+                                node.get("__typename") == "StatusContext"
+                                and node.get("state") == "PENDING"
+                            )
+                        ]
+                        s.last_summary = {
+                            "total": total_count,
+                            "pending": len(pending_nodes)
+                            if pending_nodes
+                            else (
+                                total_count if (has_queued or has_in_progress) else 0
+                            ),
+                            "passed": 0,
+                            "failed": 0,
+                            "early_failed_entities": len(s.known_failed_entities),
+                            "running_jobs": pending_nodes,
+                        }
+                        s.last_all_queued = (
+                            total_count > 0 and has_queued and not has_in_progress
+                        )
+                        s.deferred_keys = set()
+        except RateLimitTimeoutError as exc:
+            elapsed = clock() - start_time
+            emit(
+                {
+                    "event": "timeout",
+                    "reason": "rate_limit_reset_exceeds_timeout",
+                    "elapsed_seconds": round(elapsed, 2),
+                    "rate_limit_resource": exc.resource,
+                    "rate_limit_reset_epoch": exc.reset_epoch,
+                    "rate_limit_wait_seconds": round(exc.wait_seconds, 2),
+                    "targets": target_summaries(),
+                    "summary": aggregate_summary(),
+                }
+            )
+            return EXIT_TIMEOUT, emitted_events
+
+        elapsed = clock() - start_time
+        need_short_settle = False
+        for s in active_states:
+            if s.terminal_status is not None:
+                continue
+            checks_ready = (
+                s.last_summary["total"] > 0
+                and s.last_summary["total"] >= config.expected_checks
+            )
+            if not checks_ready:
+                if elapsed >= config.startup_grace:
+                    s.terminal_status = "timeout"
+                    if config.mode == "stream":
+                        event_name = (
+                            "no_checks_appeared"
+                            if s.last_summary["total"] == 0
+                            else "timeout"
+                        )
+                        emit(
+                            {
+                                "event": event_name,
+                                "repo": s.target.repo,
+                                "target_kind": "pr",
+                                "pr_number": s.target.pr_number,
+                                "sha": s.target.sha,
+                                "elapsed_seconds": round(elapsed, 2),
+                                "summary": s.last_summary,
+                            }
+                        )
+                continue
+
+            if s.last_summary["pending"] == 0:
+                if s.deferred_keys and elapsed < config.timeout:
+                    need_short_settle = True
+                    continue
+                if (
+                    elapsed < config.startup_grace
+                    and config.settle_seconds > 0
+                    and not s.settled_once
+                ):
+                    s.settled_once = True
+                    need_short_settle = True
+                    continue
+                if s.known_failed_entities:
+                    s.terminal_status = "failed"
+                    if config.mode == "stream":
+                        emit(
+                            {
+                                "event": "completed_with_failures",
+                                "repo": s.target.repo,
+                                "target_kind": "pr",
+                                "pr_number": s.target.pr_number,
+                                "sha": s.target.sha,
+                                "elapsed_seconds": round(elapsed, 2),
+                                "failed_entities": sorted(s.known_failed_entities),
+                                "summary": s.last_summary,
+                            }
+                        )
+                else:
+                    s.terminal_status = "passed"
+                    if config.mode == "stream":
+                        emit(
+                            {
+                                "event": "all_passed",
+                                "repo": s.target.repo,
+                                "target_kind": "pr",
+                                "pr_number": s.target.pr_number,
+                                "sha": s.target.sha,
+                                "elapsed_seconds": round(elapsed, 2),
+                                "summary": s.last_summary,
+                            }
+                        )
+
+        still_active = [s for s in states if s.terminal_status is None]
+        if not still_active:
+            break
+
+        if elapsed >= config.timeout:
+            emit(
+                {
+                    "event": "timeout",
+                    "elapsed_seconds": round(elapsed, 2),
+                    "targets": target_summaries(),
+                    "summary": aggregate_summary(),
+                }
+            )
+            return EXIT_TIMEOUT, emitted_events
+
+        if session.tick_modified or tick_changed:
+            unchanged_streak = 0
+        else:
+            unchanged_streak += 1
+
+        remaining = max(0.0, config.timeout - elapsed)
+        if need_short_settle and config.settle_seconds > 0:
+            sleep_step = min(config.interval, config.settle_seconds, remaining)
+        else:
+            all_queued = all(s.last_all_queued for s in still_active)
+            startup_wait = any(
+                s.last_summary["total"] == 0
+                or s.last_summary["total"] < config.expected_checks
+                for s in still_active
+            )
+            adaptive_step = compute_next_interval(
+                config,
+                all_queued=all_queued,
+                unchanged_streak=unchanged_streak,
+                remaining_quota=session.min_remaining_quota(),
+                is_startup_wait=startup_wait,
+            )
+            sleep_step = min(adaptive_step, remaining)
+        sleep_fn(sleep_step)
+
+    elapsed = clock() - start_time
+    any_failed = any(s.terminal_status == "failed" for s in states)
+    any_timeout = any(s.terminal_status == "timeout" for s in states)
+    any_superseded = any(s.terminal_status == "superseded" for s in states)
+
+    if config.mode == "stream":
+        emit(
+            {
+                "event": "multi_complete",
+                "elapsed_seconds": round(elapsed, 2),
+                "targets": target_summaries(),
+                "summary": aggregate_summary(),
+            }
+        )
+        if any_failed:
+            return EXIT_FAILURE, emitted_events
+        if any_superseded:
+            return EXIT_SUPERSEDED, emitted_events
+        if any_timeout:
+            return EXIT_TIMEOUT, emitted_events
+        return EXIT_ALL_PASSED, emitted_events
+
+    if any_failed:
+        emit(
+            {
+                "event": "completed_with_failures",
+                "elapsed_seconds": round(elapsed, 2),
+                "failed_entities": sorted(
+                    {
+                        f"{s.key}:{entity}"
+                        for s in states
+                        for entity in s.known_failed_entities
+                    }
+                ),
+                "targets": target_summaries(),
+                "summary": aggregate_summary(),
+            }
+        )
+        return EXIT_FAILURE, emitted_events
+
+    if any_timeout:
+        emit(
+            {
+                "event": "timeout",
+                "elapsed_seconds": round(elapsed, 2),
+                "targets": target_summaries(),
+                "summary": aggregate_summary(),
+            }
+        )
+        return EXIT_TIMEOUT, emitted_events
+
+    if any_superseded:
+        return EXIT_SUPERSEDED, emitted_events
+
+    emit(
+        {
+            "event": "all_passed",
+            "elapsed_seconds": round(elapsed, 2),
+            "targets": target_summaries(),
+            "summary": aggregate_summary(),
+        }
+    )
+    return EXIT_ALL_PASSED, emitted_events
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1510,17 +2967,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo",
         help="Target GitHub repository in OWNER/REPO format (default: current repo via gh).",
     )
-    target_group = parser.add_mutually_exclusive_group()
-    target_group.add_argument("--pr", type=int, help="Pull request number to watch.")
-    target_group.add_argument(
+    parser.add_argument(
+        "--target",
+        action="append",
+        default=[],
+        help="Pull request target in OWNER/REPO#PR format (repeatable for multi-PR watch).",
+    )
+    parser.add_argument(
+        "--pr",
+        action="append",
+        type=int,
+        default=[],
+        help="Pull request number to watch (repeatable for multi-PR watch within --repo).",
+    )
+    parser.add_argument(
         "--run", type=int, help="GitHub Actions workflow run ID to watch."
     )
-    target_group.add_argument(
-        "--branch", help="Branch name whose head commit CI to watch."
-    )
-    target_group.add_argument(
-        "--sha", help="Commit SHA (full or abbreviated) to watch."
-    )
+    parser.add_argument("--branch", help="Branch name whose head commit CI to watch.")
+    parser.add_argument("--sha", help="Commit SHA (full or abbreviated) to watch.")
 
     parser.add_argument(
         "--mode",
@@ -1532,13 +2996,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--interval",
         type=float,
         default=10.0,
-        help="Polling interval in seconds (default: 10).",
+        help="Base polling interval in seconds (default: 10).",
+    )
+    parser.add_argument(
+        "--max-interval",
+        type=float,
+        default=60.0,
+        help="Maximum adaptive polling interval in seconds when queued/idle (default: 60).",
+    )
+    parser.add_argument(
+        "--no-adaptive-interval",
+        action="store_true",
+        help="Disable adaptive backoff on queued/unchanged ticks (rate-limit quota floors still apply).",
     )
     parser.add_argument(
         "--timeout",
         type=float,
-        default=1800.0,
-        help="Maximum watch duration in seconds (default: 1800).",
+        default=3600.0,
+        help="Maximum watch duration in seconds (default: 3600).",
     )
     parser.add_argument(
         "--startup-grace",
@@ -1603,6 +3078,8 @@ def _validate_args(args: argparse.Namespace) -> WatchConfig:
     """Validate CLI arguments and compile regex filters into a :class:`WatchConfig`."""
     if args.interval <= 0:
         raise CiWatchError("--interval must be > 0")
+    if args.max_interval < 0:
+        raise CiWatchError("--max-interval must be >= 0")
     if args.timeout <= 0:
         raise CiWatchError("--timeout must be > 0")
     if args.startup_grace < 0:
@@ -1614,6 +3091,34 @@ def _validate_args(args: argparse.Namespace) -> WatchConfig:
     if args.log_tail < 0:
         raise CiWatchError("--log-tail must be >= 0")
 
+    pr_list = list(args.pr or [])
+    target_list = list(args.target or [])
+    selector_count = sum(
+        [
+            bool(target_list),
+            bool(pr_list),
+            args.run is not None,
+            args.branch is not None,
+            args.sha is not None,
+        ]
+    )
+    if selector_count > 1:
+        raise CiWatchError(
+            "--target, --pr, --run, --branch, and --sha are mutually exclusive"
+        )
+    for pr_num in pr_list:
+        if pr_num <= 0:
+            raise CiWatchError(f"--pr must be > 0, got {pr_num}")
+    for spec in target_list:
+        # Validate syntax early; if #PR without repo, resolve_cli_targets supplies default_repo.
+        match = _TARGET_SPEC_RE.match(spec.strip())
+        if not match or int(match.group(2)) <= 0:
+            raise CiWatchError(
+                f"Invalid --target {spec!r}; expected OWNER/REPO#PR (or #PR with --repo)"
+            )
+        if match.group(1):
+            _split_owner_repo(match.group(1))
+
     try:
         ignore_checks = tuple(re.compile(pattern) for pattern in args.ignore_check)
         ignore_steps = tuple(re.compile(pattern) for pattern in args.ignore_step)
@@ -1623,6 +3128,8 @@ def _validate_args(args: argparse.Namespace) -> WatchConfig:
     return WatchConfig(
         mode=args.mode,
         interval=args.interval,
+        max_interval=args.max_interval,
+        adaptive_interval=not args.no_adaptive_interval,
         timeout=args.timeout,
         startup_grace=args.startup_grace,
         settle_seconds=args.settle_seconds,
@@ -1637,15 +3144,62 @@ def _validate_args(args: argparse.Namespace) -> WatchConfig:
     )
 
 
+def _extract_pr_specs(
+    args: argparse.Namespace,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> list[tuple[str, int]]:
+    """Expand ``--target`` or ``--pr`` into deduplicated ``(repo, pr_number)`` pairs."""
+    target_list = list(args.target or [])
+    pr_list = list(args.pr or [])
+    specs: list[tuple[str, int]] = []
+    default_repo = args.repo
+
+    if target_list:
+        for raw_spec in target_list:
+            match = _TARGET_SPEC_RE.match(raw_spec.strip())
+            if match and not match.group(1) and default_repo is None:
+                default_repo = detect_current_repo(runner=runner)
+            specs.append(parse_target_spec(raw_spec, default_repo=default_repo))
+    elif pr_list:
+        resolved_repo = default_repo or detect_current_repo(runner=runner)
+        for pr_num in pr_list:
+            specs.append((resolved_repo, pr_num))
+
+    deduped: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for item in specs:
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    return deduped
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
         config = _validate_args(args)
+        pr_specs = _extract_pr_specs(args)
+        if len(pr_specs) > 1:
+            targets = resolve_multi_targets(pr_specs)
+            rc, _ = watch_multi_ci(targets, config)
+            return rc
+        if len(pr_specs) == 1:
+            repo_val, pr_num = pr_specs[0]
+            target = resolve_target(
+                repo=repo_val,
+                pr=pr_num,
+                run_id=None,
+                branch=None,
+                sha=None,
+            )
+            rc, _ = watch_ci(target, config)
+            return rc
         target = resolve_target(
             repo=args.repo,
-            pr=args.pr,
+            pr=None,
             run_id=args.run,
             branch=args.branch,
             sha=args.sha,

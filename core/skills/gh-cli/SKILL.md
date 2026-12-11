@@ -201,6 +201,8 @@ gh pr create --fill
 
 # 3. Wait for CI/checks with early-alert watcher (or fallback to gh pr checks --watch --fail-fast)
 ci-watch --state-file /tmp/ci-watch.json --json
+# Or monitor multiple PRs in one process via GraphQL rollup + conditional ETag REST
+ci-watch --target owner/repo#1 --target owner/repo#2 --state-file /tmp/ci-watch-multi.json --json
 
 # 4. Merge when ready
 gh pr merge --squash --delete-branch
