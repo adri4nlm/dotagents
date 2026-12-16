@@ -1,0 +1,216 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adri4nlm.github.io/dotagents/schemas/frontend-ux-audit/v1/verdict-schema.json",
+  "title": "Frontend UX Audit Jury Verdict",
+  "description": "Strict JSON verdict contract matching orch jury submit for frontend visual and UX audits, enforced by scripts/validate-ux-audit.py.",
+  "type": "object",
+  "$defs": {
+    "commitSha": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{7,40}$",
+      "description": "Git commit SHA (7 to 40 hex characters) under review."
+    },
+    "imageArtifactPath": {
+      "type": "string",
+      "minLength": 5,
+      "pattern": "^[^\\r\\n\\t\\0]+\\.(png|jpe?g|webp|gif|bmp|avif|PNG|JPE?G|WEBP|GIF|BMP|AVIF)$",
+      "description": "Path to a real rendered raster screenshot artifact inspected by the juror."
+    },
+    "severity": {
+      "type": "string",
+      "enum": [
+        "P0",
+        "P1",
+        "P2",
+        "P3"
+      ]
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "visual-evidence",
+        "collision-overflow",
+        "legibility-hierarchy",
+        "design-system-tokens",
+        "interactive-ergonomics",
+        "scope-discipline"
+      ]
+    },
+    "blockerItem": {
+      "type": "object",
+      "properties": {
+        "severity": {
+          "$ref": "#/$defs/severity"
+        },
+        "category": {
+          "$ref": "#/$defs/category"
+        },
+        "location": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Source file:line, component name, or UI surface location."
+        },
+        "issue": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Concrete customer-facing defect observed."
+        },
+        "fix": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Smallest concrete change required to resolve the defect."
+        },
+        "artifact": {
+          "$ref": "#/$defs/imageArtifactPath",
+          "description": "Optional screenshot artifact demonstrating the defect."
+        }
+      },
+      "required": [
+        "severity",
+        "category",
+        "location",
+        "issue",
+        "fix"
+      ],
+      "additionalProperties": false
+    },
+    "scopePruneItem": {
+      "type": "object",
+      "properties": {
+        "location": {
+          "type": "string",
+          "minLength": 1,
+          "description": "File path or symbol containing out-of-scope churn or speculative hack."
+        },
+        "issue": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why this CSS hack, dead wrapper, or edit must be pruned."
+        },
+        "fix": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Concrete prune action."
+        }
+      },
+      "required": [
+        "location",
+        "issue",
+        "fix"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "properties": {
+    "commit_sha": {
+      "$ref": "#/$defs/commitSha"
+    },
+    "surface": {
+      "type": "string",
+      "const": "frontend"
+    },
+    "juror_role": {
+      "type": "string",
+      "const": "auditor-frontend"
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "GO",
+        "BLOCK"
+      ]
+    },
+    "checked_artifacts": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/imageArtifactPath"
+      },
+      "description": "Rendered screenshot image paths visually inspected by the juror. Must contain >= 1 real image path when verdict is GO."
+    },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/blockerItem"
+      },
+      "description": "Structured UX and visual findings. Must contain zero P0/P1 items when verdict is GO."
+    },
+    "scope_prune": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/scopePruneItem"
+      },
+      "description": "Speculative CSS hacks, dead wrappers, or out-of-scope UI edits to strip. Must be empty when verdict is GO."
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional concise one-paragraph customer-eyes summary."
+    },
+    "author_vendor": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional model vendor identifier of the UI author (for cross-vendor independence checks)."
+    },
+    "juror_vendor": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional model vendor identifier of the frontend juror (must differ from author_vendor on GO)."
+    },
+    "viewports_checked": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional matrix of themes, viewports, and open overlays inspected (for example desktop-dark-menu-open, mobile-light)."
+    }
+  },
+  "required": [
+    "commit_sha",
+    "surface",
+    "juror_role",
+    "verdict",
+    "checked_artifacts",
+    "blockers",
+    "scope_prune"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "verdict": {
+            "const": "GO"
+          }
+        },
+        "required": [
+          "verdict"
+        ]
+      },
+      "then": {
+        "properties": {
+          "checked_artifacts": {
+            "minItems": 1
+          },
+          "blockers": {
+            "items": {
+              "properties": {
+                "severity": {
+                  "enum": [
+                    "P2",
+                    "P3"
+                  ]
+                }
+              }
+            }
+          },
+          "scope_prune": {
+            "maxItems": 0
+          }
+        }
+      }
+    }
+  ],
+  "additionalProperties": false
+}

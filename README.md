@@ -20,7 +20,7 @@ dotagents/
 │   ├── AGENTS.md                 # Canonical personal runtime & opt-in delegation baseline
 │   ├── agents/                   # Read-only boundary roles (reviewer, verifier)
 │   ├── rules/                    # SOUL.md, simplified_technical_english.md, rtk.md
-│   └── skills/                   # Curated 9 universal CLI-agnostic & repo-agnostic skills
+│   └── skills/                   # Curated 10 universal CLI-agnostic & repo-agnostic skills
 ├── profiles/                     # Stack-specific local skill directories (rust, frontend)
 ├── external/                     # Audited third-party skill repositories pinned by Git submodule commit SHA
 ├── hooks/quality-gate/           # Dual-phase Rust hook (PreToolUse syntax guard + PostToolUse auto-formatter)
@@ -45,7 +45,7 @@ cd dotagents
 ./scripts/verify.sh
 ```
 
-By default, `./install.sh` installs only the 9 universal `core/skills/` without initializing external submodules.
+By default, `./install.sh` installs only the 10 universal `core/skills/` without initializing external submodules.
 
 ### Opt-In Stack Profiles
 

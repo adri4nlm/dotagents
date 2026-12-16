@@ -11,6 +11,7 @@ jq empty \
     "$DOTAGENTS_DIR/adapters/antigravity/keybindings.json" \
     "$DOTAGENTS_DIR/adapters/claude/hooks.fragment.json" \
     "$DOTAGENTS_DIR/adapters/claude/settings.base.json" \
+    "$DOTAGENTS_DIR/core/skills/frontend-ux-audit/references/verdict-schema.json" \
     "$HOME/.gemini/config/config.json" \
     "$HOME/.gemini/config/hooks.json" \
     "$HOME/.gemini/config/skills.json" \
@@ -20,9 +21,10 @@ python3 -c 'import pathlib, sys, tomllib; tomllib.loads(pathlib.Path(sys.argv[1]
 
 echo "==> 2. Validating shell scripts, Python tools & Markdown"
 bash -n "$DOTAGENTS_DIR/install.sh" "$DOTAGENTS_DIR/scripts/verify.sh" "$DOTAGENTS_DIR/hooks/quality-gate/build.sh"
-python3 -m py_compile "$DOTAGENTS_DIR/scripts/ci-watch" "$DOTAGENTS_DIR/scripts/report-friction" "$DOTAGENTS_DIR/scripts/audit-skills.py" "$DOTAGENTS_DIR/scripts/dotagents-profile" "$DOTAGENTS_DIR/core/skills/deep-code-audit/scripts/validate-audit.py" "$DOTAGENTS_DIR/core/skills/deep-code-audit/scripts/test_validate_audit.py"
+python3 -m py_compile "$DOTAGENTS_DIR/scripts/ci-watch" "$DOTAGENTS_DIR/scripts/report-friction" "$DOTAGENTS_DIR/scripts/audit-skills.py" "$DOTAGENTS_DIR/scripts/dotagents-profile" "$DOTAGENTS_DIR/core/skills/deep-code-audit/scripts/validate-audit.py" "$DOTAGENTS_DIR/core/skills/deep-code-audit/scripts/test_validate_audit.py" "$DOTAGENTS_DIR/core/skills/frontend-ux-audit/scripts/validate-ux-audit.py" "$DOTAGENTS_DIR/core/skills/frontend-ux-audit/scripts/test_validate_ux_audit.py"
 python3 -m unittest discover -s "$DOTAGENTS_DIR/scripts" -p 'test_*.py' -v
 python3 "$DOTAGENTS_DIR/core/skills/deep-code-audit/scripts/test_validate_audit.py" -v
+python3 "$DOTAGENTS_DIR/core/skills/frontend-ux-audit/scripts/test_validate_ux_audit.py" -v
 python3 "$DOTAGENTS_DIR/scripts/audit-skills.py"
 rumdl fmt --check --no-cache --disable MD013 \
     "$DOTAGENTS_DIR/README.md" \
@@ -325,12 +327,14 @@ assert not (home / ".claude/skills/rust-best-practices").exists()
 assert not (home / ".claude/skills/impeccable").exists()
 assert (home / ".claude/skills/gh-cli").is_symlink()
 assert (home / ".claude/skills/deep-code-audit").is_symlink()
+assert (home / ".claude/skills/frontend-ux-audit").is_symlink()
 assert not (home / ".codex/skills/golang-how-to").exists()
 assert not (home / ".codex/skills/ruff").exists()
 assert not (home / ".codex/skills/rust-best-practices").exists()
 assert not (home / ".codex/skills/impeccable").exists()
 assert (home / ".codex/skills/gh-cli").is_symlink()
 assert (home / ".codex/skills/deep-code-audit").is_symlink()
+assert (home / ".codex/skills/frontend-ux-audit").is_symlink()
 PY
 
 echo "==> 6b. Testing non-destructive Codex preservation (auth.json, existing config.toml, .system, local skills)"
