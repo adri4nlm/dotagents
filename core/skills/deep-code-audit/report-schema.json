@@ -1,0 +1,536 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adri4nlm.github.io/dotagents/schemas/deep-code-audit/v1/report-schema.json",
+  "title": "Deep Code Audit Artifact Schemas",
+  "description": "Contracts for coverage-ledger.json, findings.json, and prune-list.json enforced by scripts/validate-audit.py.",
+  "$defs": {
+    "canonicalAgentId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "unitId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._:/-]{0,127}$"
+    },
+    "fingerprint": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]{2,127}$",
+      "description": "Stable source-derived root-cause ID without line numbers, wave numbers, or severity."
+    },
+    "repoRelativePath": {
+      "type": "string",
+      "minLength": 1,
+      "not": {
+        "pattern": "(^/|\\\\|(^|/)\\.\\.(/|$))"
+      }
+    },
+    "location": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "$ref": "#/$defs/repoRelativePath"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "file",
+        "line"
+      ],
+      "additionalProperties": false
+    },
+    "coverageUnit": {
+      "type": "object",
+      "properties": {
+        "unit_id": {
+          "$ref": "#/$defs/unitId"
+        },
+        "subsystem": {
+          "type": "string",
+          "minLength": 1
+        },
+        "risk_class": {
+          "type": "string",
+          "enum": [
+            "concurrency-state",
+            "contracts-wire",
+            "error-lifecycle",
+            "data-persistence",
+            "scope-hygiene",
+            "stack-runtime",
+            "build-ci",
+            "security-handoff"
+          ]
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/repoRelativePath"
+          }
+        },
+        "companions": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "planned",
+            "in_progress",
+            "covered",
+            "finding",
+            "blocked",
+            "deferred",
+            "out_of_scope",
+            "security_handoff"
+          ]
+        },
+        "owner_agent": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/canonicalAgentId"
+            }
+          ]
+        },
+        "finding_fingerprints": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/fingerprint"
+          }
+        },
+        "reason": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ]
+        }
+      },
+      "required": [
+        "unit_id",
+        "subsystem",
+        "risk_class",
+        "files",
+        "companions",
+        "status",
+        "owner_agent",
+        "finding_fingerprints",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "coverageLedger": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "base_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "head_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile": {
+          "type": "string",
+          "enum": [
+            "quick",
+            "standard",
+            "deep"
+          ]
+        },
+        "changed_files": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/repoRelativePath"
+          }
+        },
+        "units": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/coverageUnit"
+          }
+        }
+      },
+      "required": [
+        "schema_version",
+        "base_ref",
+        "head_ref",
+        "profile",
+        "changed_files",
+        "units"
+      ],
+      "additionalProperties": false
+    },
+    "confirmedFinding": {
+      "type": "object",
+      "properties": {
+        "fingerprint": {
+          "$ref": "#/$defs/fingerprint"
+        },
+        "unit_id": {
+          "$ref": "#/$defs/unitId"
+        },
+        "verdict": {
+          "type": "string",
+          "const": "confirmed"
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "P0",
+            "P1",
+            "P2",
+            "P3"
+          ]
+        },
+        "label": {
+          "type": "string",
+          "enum": [
+            "blocker",
+            "suggestion",
+            "nit"
+          ]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "trigger_chain": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "violated_invariant": {
+          "type": "string",
+          "minLength": 1
+        },
+        "concrete_failure_mode": {
+          "type": "string",
+          "minLength": 1
+        },
+        "verification_evidence": {
+          "type": "string",
+          "minLength": 1
+        },
+        "minimal_fix": {
+          "type": "string",
+          "minLength": 1
+        },
+        "hunter_agent": {
+          "$ref": "#/$defs/canonicalAgentId"
+        },
+        "verifier_agent": {
+          "$ref": "#/$defs/canonicalAgentId"
+        }
+      },
+      "required": [
+        "fingerprint",
+        "unit_id",
+        "verdict",
+        "severity",
+        "label",
+        "title",
+        "location",
+        "trigger_chain",
+        "violated_invariant",
+        "concrete_failure_mode",
+        "verification_evidence",
+        "minimal_fix",
+        "hunter_agent",
+        "verifier_agent"
+      ],
+      "additionalProperties": false
+    },
+    "needsValidationFinding": {
+      "type": "object",
+      "description": "Blocked source-grounded hypothesis. MUST NOT carry severity or label.",
+      "properties": {
+        "fingerprint": {
+          "$ref": "#/$defs/fingerprint"
+        },
+        "unit_id": {
+          "$ref": "#/$defs/unitId"
+        },
+        "verdict": {
+          "type": "string",
+          "const": "needs_validation"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "trigger_chain": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "violated_invariant": {
+          "type": "string",
+          "minLength": 1
+        },
+        "concrete_failure_mode": {
+          "type": "string",
+          "minLength": 1
+        },
+        "missing_fact": {
+          "type": "string",
+          "minLength": 1
+        },
+        "validation_plan": {
+          "type": "string",
+          "minLength": 1
+        },
+        "minimal_fix": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ]
+        },
+        "hunter_agent": {
+          "$ref": "#/$defs/canonicalAgentId"
+        },
+        "verifier_agent": {
+          "$ref": "#/$defs/canonicalAgentId"
+        }
+      },
+      "required": [
+        "fingerprint",
+        "unit_id",
+        "verdict",
+        "title",
+        "location",
+        "trigger_chain",
+        "violated_invariant",
+        "concrete_failure_mode",
+        "missing_fact",
+        "validation_plan",
+        "hunter_agent",
+        "verifier_agent"
+      ],
+      "additionalProperties": false
+    },
+    "rejectedFinding": {
+      "type": "object",
+      "description": "Disproved candidate retained for audit trail. MUST NOT carry severity or label.",
+      "properties": {
+        "fingerprint": {
+          "$ref": "#/$defs/fingerprint"
+        },
+        "unit_id": {
+          "$ref": "#/$defs/unitId"
+        },
+        "verdict": {
+          "type": "string",
+          "const": "rejected"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "trigger_chain": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "violated_invariant": {
+          "type": "string",
+          "minLength": 1
+        },
+        "concrete_failure_mode": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rejection_reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "minimal_fix": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ]
+        },
+        "hunter_agent": {
+          "$ref": "#/$defs/canonicalAgentId"
+        },
+        "verifier_agent": {
+          "$ref": "#/$defs/canonicalAgentId"
+        }
+      },
+      "required": [
+        "fingerprint",
+        "unit_id",
+        "verdict",
+        "title",
+        "location",
+        "trigger_chain",
+        "violated_invariant",
+        "concrete_failure_mode",
+        "rejection_reason",
+        "hunter_agent",
+        "verifier_agent"
+      ],
+      "additionalProperties": false
+    },
+    "findingsList": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/confirmedFinding"
+          },
+          {
+            "$ref": "#/$defs/needsValidationFinding"
+          },
+          {
+            "$ref": "#/$defs/rejectedFinding"
+          }
+        ]
+      }
+    },
+    "pruneLocation": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "oneOf": [
+            {
+              "type": "string",
+              "const": "git-history"
+            },
+            {
+              "$ref": "#/$defs/repoRelativePath"
+            }
+          ]
+        },
+        "lines": {
+          "type": "string",
+          "minLength": 1
+        },
+        "commit": {
+          "type": "string",
+          "minLength": 4
+        }
+      },
+      "required": [
+        "file"
+      ],
+      "additionalProperties": false
+    },
+    "pruneItem": {
+      "type": "object",
+      "properties": {
+        "item_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "PRUNE",
+            "SQUASH",
+            "KEEP"
+          ]
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "out_of_scope_edit",
+            "speculative_abstraction",
+            "dead_code",
+            "robotic_comment",
+            "mock_only_test",
+            "noisy_commit",
+            "ai_attribution_leak",
+            "justified_change"
+          ]
+        },
+        "location": {
+          "$ref": "#/$defs/pruneLocation"
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 1
+        },
+        "recommended_change": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ]
+        }
+      },
+      "required": [
+        "item_id",
+        "action",
+        "category",
+        "location",
+        "rationale"
+      ],
+      "additionalProperties": false
+    },
+    "pruneList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/pruneItem"
+      }
+    }
+  }
+}
