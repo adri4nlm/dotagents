@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage workspace-scoped dotagents skill profiles for Antigravity and Claude Code."""
+"""Manage workspace-scoped dotagents skill profiles for Antigravity, Claude Code, and Codex CLI."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ EXCLUDE_LINES = [
     ".agents/skills.json",
     ".agents/skills/",
     ".claude/skills/",
+    ".codex/skills/",
 ]
 STATE_REL = Path(".agents/.dotagents-profile.json")
 AGY_SKILLS_REL = Path(".agents/skills.json")
@@ -350,7 +351,14 @@ def _ensure_git_exclude(target_dir: Path) -> bool:
 
 
 def _prune_empty_dirs(target_dir: Path) -> None:
-    for rel in (".claude/skills", ".claude", ".agents/skills", ".agents"):
+    for rel in (
+        ".claude/skills",
+        ".claude",
+        ".codex/skills",
+        ".codex",
+        ".agents/skills",
+        ".agents",
+    ):
         d = target_dir / rel
         if d.is_dir() and not any(d.iterdir()):
             d.rmdir()
@@ -367,6 +375,11 @@ def _cleanup_managed_state(target_dir: Path) -> None:
 
     for name in state.get("claude_symlinks", []):
         p = target_dir / ".claude/skills" / name
+        if p.is_symlink():
+            p.unlink()
+
+    for name in state.get("codex_symlinks", []):
+        p = target_dir / ".codex/skills" / name
         if p.is_symlink():
             p.unlink()
 
@@ -447,6 +460,17 @@ def cmd_apply(
             dest.symlink_to(src)
             claude_symlinks.append(name)
 
+    codex_dir = target_dir / ".codex/skills"
+    codex_dir.mkdir(parents=True, exist_ok=True)
+    codex_symlinks: list[str] = []
+    for name, src in skills:
+        dest = codex_dir / name
+        if dest.is_symlink():
+            dest.unlink()
+        if not dest.exists():
+            dest.symlink_to(src)
+            codex_symlinks.append(name)
+
     excluded = _ensure_git_exclude(target_dir) if update_exclude else False
 
     state_path = target_dir / STATE_REL
@@ -457,6 +481,7 @@ def cmd_apply(
         "managed_skills_json": managed_skills_json,
         "agents_symlinks": agents_symlinks,
         "claude_symlinks": claude_symlinks,
+        "codex_symlinks": codex_symlinks,
     }
     state_path.write_text(json.dumps(state_payload, indent=2) + "\n", encoding="utf-8")
 
@@ -469,6 +494,7 @@ def cmd_apply(
         "managed_skills_json": managed_skills_json,
         "agents_symlinks_count": len(agents_symlinks),
         "claude_symlinks_count": len(claude_symlinks),
+        "codex_symlinks_count": len(codex_symlinks),
         "git_excluded": excluded,
     }
 

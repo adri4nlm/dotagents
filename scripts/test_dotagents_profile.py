@@ -108,10 +108,12 @@ class DotagentsProfileTests(unittest.TestCase):
 
         res = dotagents_profile.cmd_apply(self.dotagents, repo, "rust")
         self.assertEqual(res["profiles"], ["rust"])
+        self.assertEqual(res["codex_symlinks_count"], 2)
         self.assertTrue((repo / ".agents/skills.json").is_file())
         self.assertTrue(
             (repo / ".claude/skills/rust-best-practices/SKILL.md").is_file()
         )
+        self.assertTrue((repo / ".codex/skills/rust-best-practices/SKILL.md").is_file())
         status = subprocess.check_output(
             ["git", "-C", str(repo), "status", "--porcelain"], text=True
         )
@@ -134,6 +136,7 @@ class DotagentsProfileTests(unittest.TestCase):
         self.assertTrue(wt_res["git_excluded"])
         self.assertTrue((wt / ".agents/skills.json").is_file())
         self.assertTrue((wt / ".claude/skills/ruff/SKILL.md").is_file())
+        self.assertTrue((wt / ".codex/skills/ruff/SKILL.md").is_file())
         wt_status = subprocess.check_output(
             ["git", "-C", str(wt), "status", "--porcelain"], text=True
         )
@@ -144,10 +147,13 @@ class DotagentsProfileTests(unittest.TestCase):
         ws.mkdir()
         dotagents_profile.cmd_apply(self.dotagents, ws, "rust")
         self.assertTrue((ws / ".claude/skills/rust-best-practices").is_symlink())
+        self.assertTrue((ws / ".codex/skills/rust-best-practices").is_symlink())
 
         dotagents_profile.cmd_apply(self.dotagents, ws, "python")
         self.assertFalse((ws / ".claude/skills/rust-best-practices").exists())
+        self.assertFalse((ws / ".codex/skills/rust-best-practices").exists())
         self.assertTrue((ws / ".claude/skills/ruff").is_symlink())
+        self.assertTrue((ws / ".codex/skills/ruff").is_symlink())
         agy = json.loads((ws / ".agents/skills.json").read_text(encoding="utf-8"))
         self.assertEqual(agy["profiles"], ["python"])
 
@@ -189,14 +195,20 @@ class DotagentsProfileTests(unittest.TestCase):
         custom = ws / ".claude/skills/custom-local"
         custom.mkdir(parents=True)
         (custom / "SKILL.md").write_text("custom", encoding="utf-8")
+        custom_codex = ws / ".codex/skills/custom-codex"
+        custom_codex.mkdir(parents=True)
+        (custom_codex / "SKILL.md").write_text("custom", encoding="utf-8")
 
         dotagents_profile.cmd_apply(self.dotagents, ws, "rust")
         self.assertTrue((ws / ".claude/skills/rust-best-practices").is_symlink())
+        self.assertTrue((ws / ".codex/skills/rust-best-practices").is_symlink())
 
         dotagents_profile.cmd_clear(ws)
         self.assertFalse((ws / ".claude/skills/rust-best-practices").exists())
+        self.assertFalse((ws / ".codex/skills/rust-best-practices").exists())
         self.assertFalse((ws / ".agents/skills.json").exists())
         self.assertTrue((custom / "SKILL.md").is_file())
+        self.assertTrue((custom_codex / "SKILL.md").is_file())
 
     def test_tracked_skills_json_is_not_overwritten(self) -> None:
         repo = self.root / "tracked_repo"
@@ -305,6 +317,8 @@ class DotagentsProfileTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue((ws / ".claude/skills/ruff/SKILL.md").is_file())
         self.assertTrue((ws / ".claude/skills/custom-ssh-ops/SKILL.md").is_file())
+        self.assertTrue((ws / ".codex/skills/ruff/SKILL.md").is_file())
+        self.assertTrue((ws / ".codex/skills/custom-ssh-ops/SKILL.md").is_file())
 
         # Also verify DOTAGENTS_EXTRA_PROFILES_MANIFEST env discovery
         old_env = os.environ.get("DOTAGENTS_EXTRA_PROFILES_MANIFEST")

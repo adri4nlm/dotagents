@@ -180,7 +180,7 @@ fn apply_agy_edits(content: &str, edits: &[Value]) -> String {
     }
 
     // Match longest targets first in a single non-overlapping pass over the original content.
-    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    pairs.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
     let mut out = String::with_capacity(content.len());
     let mut i = 0;

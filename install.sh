@@ -243,12 +243,14 @@ PY
 fi
 
 AGENT_HOME="${DOTAGENTS_AGENT_HOME:-}"
+CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 
 mkdir -p "$HOME/.agents/bin" "$HOME/.agents/logs" "$HOME/.agents/skills" \
          "$HOME/.local/bin" \
          "$HOME/.gemini/config/rules" \
          "$HOME/.claude/agents" "$HOME/.claude/agents.archive" \
-         "$HOME/.claude/skills" "$HOME/.claude/skills.archive" "$HOME/.claude/hooks.archive"
+         "$HOME/.claude/skills" "$HOME/.claude/skills.archive" "$HOME/.claude/hooks.archive" \
+         "$CODEX_HOME/skills" "$CODEX_HOME/agents"
 
 # 1. Resolve or build Rust quality-gate binary (OS/arch-verified)
 QG_BIN="$HOME/.agents/bin/quality-gate"
@@ -656,6 +658,19 @@ if settings_path.exists():
 else:
     data = {}
 
+# Merge non-destructive base defaults (e.g., disable default AI commit/PR attribution)
+base_settings_path = dotagents / "adapters/claude/settings.base.json"
+if base_settings_path.is_file():
+    base_settings = json.loads(base_settings_path.read_text(encoding="utf-8"))
+    for key, val in base_settings.items():
+        if isinstance(val, dict):
+            existing = data.setdefault(key, {})
+            if isinstance(existing, dict):
+                for sub_k, sub_v in val.items():
+                    existing.setdefault(sub_k, sub_v)
+        else:
+            data.setdefault(key, val)
+
 fragment = json.loads((dotagents / "adapters/claude/hooks.fragment.json").read_text(encoding="utf-8"))
 new_pre_entries = fragment.get("PreToolUse", [])
 new_post_entries = fragment.get("PostToolUse", [])
@@ -703,10 +718,476 @@ hooks["PreToolUse"] = pre_tools
 settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY
 
+# 5. Wire Codex CLI (~/.codex, preserving auth.json, hooks.json, plugins, projects, and local skills)
+# 5a. Compose ~/.codex/AGENTS.md (Codex does not expand @path imports or load ~/.codex/rules/*.md)
+DOTAGENTS_DIR="$DOTAGENTS_DIR" CODEX_HOME="$CODEX_HOME" python3 - <<'PY'
+import os
+from pathlib import Path
+
+dotagents = Path(os.environ["DOTAGENTS_DIR"])
+codex_home = Path(os.environ["CODEX_HOME"])
+target = codex_home / "AGENTS.md"
+header = (
+    "<!-- Managed by dotagents install.sh — edit dotagents/core/ or "
+    "adapters/codex/AGENTS.md and re-run ./install.sh -->"
+)
+
+if target.is_file() and not target.is_symlink():
+    existing = target.read_text(encoding="utf-8")
+    if existing.strip() and not existing.lstrip().startswith("<!-- Managed by dotagents"):
+        backup = codex_home / "AGENTS.md.pre-dotagents.bak"
+        if not backup.exists():
+            backup.write_text(existing, encoding="utf-8")
+elif target.is_symlink():
+    target.unlink()
+
+parts = [
+    header,
+    (dotagents / "core/AGENTS.md").read_text(encoding="utf-8").strip(),
+    (dotagents / "adapters/codex/AGENTS.md").read_text(encoding="utf-8").strip(),
+    (dotagents / "core/rules/SOUL.md").read_text(encoding="utf-8").strip(),
+    (dotagents / "core/rules/simplified_technical_english.md").read_text(encoding="utf-8").strip(),
+]
+composed = "\n\n---\n\n".join(p for p in parts if p) + "\n"
+target.write_text(composed, encoding="utf-8")
+PY
+
+# 5b. Non-destructively merge adapters/codex/config.base.toml into ~/.codex/config.toml
+DOTAGENTS_DIR="$DOTAGENTS_DIR" CODEX_HOME="$CODEX_HOME" python3 - <<'PY'
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None
+
+dotagents = Path(os.environ["DOTAGENTS_DIR"])
+codex_home = Path(os.environ["CODEX_HOME"])
+base_path = dotagents / "adapters/codex/config.base.toml"
+target = codex_home / "config.toml"
+
+if not base_path.is_file():
+    sys.exit(0)
+
+base_text = base_path.read_text(encoding="utf-8")
+
+
+def parse_top_level_keys_fallback(text: str) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            break
+        m = re.match(r"^([A-Za-z0-9_-]+)\s*=\s*(.+)$", stripped)
+        if m:
+            found[m.group(1)] = m.group(2)
+    return found
+
+
+def format_toml_value(val) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, str):
+        return json.dumps(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(format_toml_value(v) for v in val) + "]"
+    raise TypeError(f"Unsupported TOML default value type: {type(val).__name__}")
+
+
+def atomic_write(path: Path, content: str, mode: int) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".config.toml.dotagents.")
+    try:
+        os.chmod(tmp_name, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+if not target.exists():
+    atomic_write(target, base_text, 0o600)
+    sys.exit(0)
+
+existing_text = target.read_text(encoding="utf-8")
+existing_mode = (os.stat(target).st_mode & 0o777) if target.exists() else 0o600
+
+if tomllib is not None:
+    base_data = tomllib.loads(base_text)
+    try:
+        existing_data = tomllib.loads(existing_text) if existing_text.strip() else {}
+    except tomllib.TOMLDecodeError as exc:
+        print(
+            f"WARNING: skipping Codex config.toml merge; existing {target} failed to parse: {exc}",
+            file=sys.stderr,
+        )
+        sys.exit(0)
+    missing_lines = [
+        f"{k} = {format_toml_value(v)}"
+        for k, v in base_data.items()
+        if not isinstance(v, dict) and k not in existing_data
+    ]
+else:
+    base_raw = parse_top_level_keys_fallback(base_text)
+    existing_raw = parse_top_level_keys_fallback(existing_text)
+    missing_lines = [
+        f"{k} = {v}" for k, v in base_raw.items() if k not in existing_raw
+    ]
+
+if not missing_lines:
+    sys.exit(0)
+
+backup = codex_home / "config.toml.pre-dotagents.bak"
+if not backup.exists():
+    atomic_write(backup, existing_text, existing_mode)
+
+# Insert missing top-level defaults BEFORE the first [table] header so TOML root scoping stays valid
+lines = existing_text.splitlines()
+
+
+def find_first_table_index(src_lines: list[str]) -> int:
+    bracket_depth = 0
+    in_triple_double = False
+    in_triple_single = False
+    for idx, line in enumerate(src_lines):
+        stripped = line.lstrip()
+        if (
+            bracket_depth == 0
+            and not in_triple_double
+            and not in_triple_single
+            and stripped.startswith("[")
+        ):
+            return idx
+        i = 0
+        n = len(line)
+        in_single = False
+        in_double = False
+        while i < n:
+            if in_triple_double:
+                if line[i : i + 3] == '"""':
+                    in_triple_double = False
+                    i += 3
+                elif line[i] == "\\":
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if in_triple_single:
+                if line[i : i + 3] == "'''":
+                    in_triple_single = False
+                    i += 3
+                else:
+                    i += 1
+                continue
+            ch = line[i]
+            if in_double:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                i += 1
+                continue
+            if in_single:
+                if ch == "'":
+                    in_single = False
+                i += 1
+                continue
+            if ch == "#":
+                break
+            if line[i : i + 3] == '"""':
+                in_triple_double = True
+                i += 3
+                continue
+            if line[i : i + 3] == "'''":
+                in_triple_single = True
+                i += 3
+                continue
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch in "[{":
+                bracket_depth += 1
+            elif ch in "]}":
+                bracket_depth = max(0, bracket_depth - 1)
+            i += 1
+    return len(src_lines)
+
+
+first_table_idx = find_first_table_index(lines)
+prefix = lines[:first_table_idx]
+suffix = lines[first_table_idx:]
+
+while prefix and not prefix[-1].strip():
+    prefix.pop()
+
+merged_lines = []
+if prefix:
+    merged_lines.extend(prefix)
+merged_lines.extend(missing_lines)
+if suffix:
+    merged_lines.append("")
+    merged_lines.extend(suffix)
+
+merged_text = "\n".join(merged_lines) + "\n"
+if tomllib is not None:
+    tomllib.loads(merged_text)
+
+atomic_write(target, merged_text, existing_mode)
+PY
+
+# 5c. Generate ~/.codex/agents/{reviewer,verifier}.toml from core/agents/*.md
+DOTAGENTS_DIR="$DOTAGENTS_DIR" CODEX_HOME="$CODEX_HOME" python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover
+    tomllib = None
+
+dotagents = Path(os.environ["DOTAGENTS_DIR"])
+codex_agents = Path(os.environ["CODEX_HOME"]) / "agents"
+codex_agents.mkdir(parents=True, exist_ok=True)
+managed_marker = "# Managed by dotagents install.sh"
+
+# Remove deprecated legacy personas only if managed by dotagents
+for legacy in ("architect.toml", "implementer.toml", "planner.toml"):
+    p = codex_agents / legacy
+    if p.is_file() and not p.is_symlink():
+        if p.read_text(encoding="utf-8").lstrip().startswith(managed_marker):
+            p.unlink()
+
+sandbox_overrides = {
+    "reviewer": "read-only",
+}
+
+
+def parse_agent_markdown(md_path: Path) -> tuple[str, str, str]:
+    raw = md_path.read_text(encoding="utf-8")
+    lines = raw.splitlines()
+    name = md_path.stem
+    description = ""
+    body = raw.strip()
+    if lines and lines[0].strip() == "---":
+        end_idx = None
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                end_idx = idx
+                break
+        if end_idx is not None:
+            for fm_line in lines[1:end_idx]:
+                if ":" not in fm_line:
+                    continue
+                key, val = fm_line.split(":", 1)
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key == "name" and val:
+                    name = val
+                elif key == "description" and val:
+                    description = val
+            body = "\n".join(lines[end_idx + 1 :]).strip()
+    return name, description, body
+
+
+for role in ("reviewer", "verifier"):
+    src = dotagents / "core/agents" / f"{role}.md"
+    if not src.is_file():
+        continue
+    name, description, body = parse_agent_markdown(src)
+    escaped_body = body.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+    toml_lines = [
+        f"{managed_marker} from core/agents/{role}.md",
+        f"name = {json.dumps(name)}",
+        f"description = {json.dumps(description)}",
+    ]
+    if role in sandbox_overrides:
+        toml_lines.append(f"sandbox_mode = {json.dumps(sandbox_overrides[role])}")
+    toml_lines.append('developer_instructions = """')
+    toml_lines.append(escaped_body)
+    toml_lines.append('"""')
+    rendered = "\n".join(toml_lines) + "\n"
+    if tomllib is not None:
+        tomllib.loads(rendered)
+    dest = codex_agents / f"{role}.toml"
+    if dest.is_symlink():
+        dest.unlink()
+    dest.write_text(rendered, encoding="utf-8")
+PY
+
+# 5d. Non-destructively link dotagents core + extra-skills + requested profiles into ~/.codex/skills/
+# (Strictly preserves .system/, real local skill directories, and non-dotagents symlinks.)
+DOTAGENTS_DIR="$DOTAGENTS_DIR" AGENT_HOME="$AGENT_HOME" CODEX_HOME="$CODEX_HOME" RESOLVED_PROFILES="$RESOLVED_PROFILES" python3 - <<'PY'
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+
+home = Path.home()
+dotagents = Path(os.environ["DOTAGENTS_DIR"]).resolve()
+raw_agent_home = os.environ.get("AGENT_HOME", "").strip()
+codex_home = Path(os.environ["CODEX_HOME"])
+codex_skills = codex_home / "skills"
+codex_skills.mkdir(parents=True, exist_ok=True)
+state_path = codex_home / ".dotagents-managed-skills.json"
+
+loader = importlib.machinery.SourceFileLoader(
+    "dotagents_profile", str(dotagents / "scripts/dotagents-profile")
+)
+spec = importlib.util.spec_from_loader("dotagents_profile", loader)
+dp = importlib.util.module_from_spec(spec)
+loader.exec_module(dp)
+
+manifest = dp.load_manifest(dotagents)
+externals = manifest.get("external", {})
+profiles = manifest.get("profiles", {})
+selected = [p for p in os.environ.get("RESOLVED_PROFILES", "").split(",") if p]
+
+# Build known managed skill names for clean removal on profile changes
+managed_names = {"golang-how-to", "vercel-react", "web-design-guidelines", "unslop"}
+if state_path.is_file():
+    try:
+        prev = json.loads(state_path.read_text(encoding="utf-8"))
+        managed_names.update(prev.get("symlinks", []))
+    except (OSError, json.JSONDecodeError):
+        pass
+
+for ext in externals.values():
+    for name in ext.get("include", []) or []:
+        managed_names.add(name)
+for base in [
+    dotagents / "core/skills",
+    *(p for p in (dotagents / "profiles").glob("*") if p.is_dir()),
+]:
+    if base.is_dir():
+        for entry in base.iterdir():
+            if entry.is_dir() and not entry.name.startswith("."):
+                managed_names.add(entry.name)
+
+managed_roots = [
+    dotagents,
+    home / ".agents/extra-skills",
+]
+if raw_agent_home:
+    managed_roots.append(Path(raw_agent_home) / "skills")
+resolved_roots = [r.resolve() for r in managed_roots if r.exists()]
+
+
+def is_under_managed_root(link_path: Path) -> bool:
+    try:
+        resolved = link_path.resolve(strict=False)
+    except OSError:
+        return False
+    for root in resolved_roots:
+        try:
+            resolved.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+# Unlink ONLY previously managed dotagents/extra-skills symlinks (never dot-entries or real dirs)
+for entry in list(codex_skills.iterdir()):
+    if entry.name.startswith("."):
+        continue
+    if entry.is_symlink() and (entry.name in managed_names or is_under_managed_root(entry)):
+        entry.unlink()
+
+linked: list[str] = []
+
+
+def link_skill(name: str, src_dir: Path) -> None:
+    if not name or name.startswith(".") or name in ("scripts", "profiles"):
+        return
+    if not (src_dir / "SKILL.md").is_file():
+        return
+    dest = codex_skills / name
+    if dest.is_symlink():
+        dest.unlink()
+    if dest.exists():
+        # Preserve non-symlink local user skill directory
+        return
+    dest.symlink_to(src_dir)
+    if name not in linked:
+        linked.append(name)
+
+
+def link_skills_from(src_dir: Path) -> None:
+    if not src_dir.is_dir():
+        return
+    for child in sorted(src_dir.iterdir(), key=lambda p: p.name):
+        if child.is_dir() and not child.name.startswith("."):
+            link_skill(child.name, child)
+
+
+link_skills_from(dotagents / "core/skills")
+if raw_agent_home:
+    link_skills_from(Path(raw_agent_home) / "skills")
+link_skills_from(home / ".agents/extra-skills")
+
+for pname in selected:
+    prof = profiles[pname]
+    prof_inc = set(prof.get("include", []) or [])
+    prof_exc = set(prof.get("exclude", []) or [])
+    for src in prof.get("sources", []):
+        src_inc = set(src.get("include", []) or []) or prof_inc
+        src_exc = set(src.get("exclude", []) or []) | prof_exc
+        if src.get("type") == "local":
+            raw_src = Path(src["path"])
+            src_dir = raw_src if raw_src.is_absolute() else (dotagents / raw_src)
+        elif src.get("type") == "external":
+            ext = externals[src["external"]]
+            sub = Path(ext.get("_base_dir", dotagents)) / ext["path"]
+            subdir = ext.get("skills_subdir", "")
+            src_dir = sub / subdir if subdir else sub
+            ext_inc = set(ext.get("include", []) or [])
+            if src_inc and ext_inc:
+                src_inc = src_inc & ext_inc
+            elif ext_inc:
+                src_inc = ext_inc
+        else:
+            continue
+        if not src_dir.is_dir():
+            continue
+        for skill_dir in sorted(src_dir.iterdir(), key=lambda p: p.name):
+            if not skill_dir.is_dir() or skill_dir.name.startswith("."):
+                continue
+            if not (skill_dir / "SKILL.md").is_file():
+                continue
+            if src_inc and skill_dir.name not in src_inc:
+                continue
+            if skill_dir.name in src_exc:
+                continue
+            link_skill(skill_dir.name, skill_dir)
+
+state_path.write_text(
+    json.dumps({"managed_by": "dotagents", "symlinks": sorted(linked)}, indent=2) + "\n",
+    encoding="utf-8",
+)
+PY
+
 # Clean broken symlinks at the end
 clean_broken_links "$HOME/.agents/skills"
 clean_broken_links "$HOME/.claude/agents"
 clean_broken_links "$HOME/.claude/skills"
 clean_broken_links "$HOME/.gemini/skills"
+clean_broken_links "$CODEX_HOME/skills"
 
 log "==> dotagents installed successfully."

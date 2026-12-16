@@ -1,6 +1,6 @@
 # dotagents
 
-Unified personal CLI runtime configuration, rules, curated core & stack skill profiles, pinned external skill submodules, and dual-phase Rust `quality-gate` hooks (`PreToolUse` syntax guard + `PostToolUse` auto-formatter) shared across **Antigravity (`agy`)** and **Claude Code**.
+Unified personal CLI runtime configuration, rules, curated core & stack skill profiles, pinned external skill submodules, default no-AI-attribution policy, and dual-phase Rust `quality-gate` hooks (`PreToolUse` syntax guard + `PostToolUse` auto-formatter) shared across **Antigravity (`agy`)**, **Claude Code**, **Codex CLI**, and **OpenCode**.
 
 > [!NOTE]
 > This repository contains the standalone agent runtime layer (rules, adapters, curated skills, profile management, and tooling). Project-specific governance and workflows belong in each repository's own `AGENTS.md`.
@@ -26,7 +26,8 @@ dotagents/
 ├── hooks/quality-gate/           # Dual-phase Rust hook (PreToolUse syntax guard + PostToolUse auto-formatter)
 ├── adapters/
 │   ├── antigravity/              # GEMINI.md, config.base.json, hooks.fragment.json, keybindings.json
-│   └── claude/                   # CLAUDE.md, hooks.fragment.json
+│   ├── claude/                   # CLAUDE.md, settings.base.json, hooks.fragment.json
+│   └── codex/                    # AGENTS.md, config.base.toml (non-destructive merge + generated agents/*.toml)
 └── scripts/
     ├── audit-skills.py           # Skill frontmatter, symlink, allowlist, Trojan Source, & prompt-injection audit
     ├── dotagents-profile         # Workspace/worktree profile manager (~/.agents/bin/dotagents-profile)
@@ -67,7 +68,7 @@ dotagents-profile status --dir .
 dotagents-profile clear --dir .
 ```
 
-`dotagents-profile` writes `.agents/skills.json` (for Antigravity) and `.claude/skills/*` symlinks (for Claude Code), excluding them in `.git/info/exclude` (resolved via `--git-common-dir` for worktrees).
+`dotagents-profile` writes `.agents/skills.json` (for Antigravity), `.claude/skills/*` symlinks (for Claude Code), and `.codex/skills/*` symlinks (for Codex CLI), excluding them in `.git/info/exclude` (resolved via `--git-common-dir` for worktrees).
 
 For single-repo containers that want a stack profile wired directly into `$HOME`, set `DOTAGENTS_PROFILES` in the environment (overridable via `--profile <name>` or `--profile none`).
 
@@ -83,6 +84,11 @@ Validate all local skills, `.gitmodules` entries, pinned commit SHAs, executable
 python3 scripts/audit-skills.py --require-initialized
 ```
 
+### Codex CLI & Default No-AI-Attribution
+
+- **No AI Attribution by Default**: `core/AGENTS.md` enforces across all agents (Antigravity, Claude Code, Codex CLI, OpenCode) that commit messages, PR titles, PR descriptions, and branch names must not include AI/agent/model names, `Co-Authored-By:` AI trailers, or "Generated with ..." footers unless explicitly requested. For Claude Code, `install.sh` also merges `adapters/claude/settings.base.json` (`"attribution": {"commit": "", "pr": ""}`) into `~/.claude/settings.json`.
+- **Codex CLI (`$CODEX_HOME`, default `~/.codex`)**: `install.sh` composes `~/.codex/AGENTS.md` (from `core/AGENTS.md`, `adapters/codex/AGENTS.md`, `SOUL.md`, and `simplified_technical_english.md`), merges missing root-level defaults from `adapters/codex/config.base.toml` into `~/.codex/config.toml` before the first `[table]` header, generates `~/.codex/agents/{reviewer,verifier}.toml` from `core/agents/*.md`, and links core + requested profile skills into `~/.codex/skills/`. Existing `auth.json`, `hooks.json`, `[projects.*]`, `[plugins.*]`, `[mcp_servers.*]`, `.system/`, and custom user skills are strictly preserved.
+
 ### Containers & Prebuilt Binaries
 
-`install.sh --container` (auto-detected under `/.dockerenv`, `DEVCONTAINER`, `REMOTE_CONTAINERS`, or `DOTAGENTS_AGENT_HOME`) sets up Antigravity and Claude Code inside containers with zero host-only paths. It reuses `/usr/local/bin/quality-gate` when runnable on the container OS/arch, builds with `cargo` or downloads a tagged release binary (`release-quality-gate.yml`) when available, and fails open if no binary is present.
+`install.sh --container` (auto-detected under `/.dockerenv`, `DEVCONTAINER`, `REMOTE_CONTAINERS`, or `DOTAGENTS_AGENT_HOME`) sets up Antigravity, Claude Code, and Codex CLI inside containers with zero host-only paths. It reuses `/usr/local/bin/quality-gate` when runnable on the container OS/arch, builds with `cargo` or downloads a tagged release binary (`release-quality-gate.yml`) when available, and fails open if no binary is present.

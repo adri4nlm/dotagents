@@ -1,0 +1,7 @@
+# Base personal defaults for OpenAI Codex CLI (managed non-destructively by dotagents).
+# Existing user keys, [projects.*], [plugins.*], [mcp_servers.*], [hooks.*], and auth.json
+# are strictly preserved. Model and approval_policy remain user/environment-controlled.
+project_doc_fallback_filenames = ["CLAUDE.md", "GEMINI.md"]
+project_doc_max_bytes = 65536
+personality = "pragmatic"
+web_search = "live"
